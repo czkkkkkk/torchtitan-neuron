@@ -12,13 +12,10 @@ Build the text model with
 adapter ignores vision and MTP weights on import. It does not train or export
 those components. A four-layer prefix of the 27B model is supported for tests.
 
-Training requires both `gdn_cte` and `gdn_cte_bwd` from
-`nkilib.experimental.gdn`. SDK 2.33.1 bundles only the forward
-kernel. Install the [public NKI Library](https://github.com/aws-neuron/nki-library/tree/ad2f1b921d8e5949fa3b9a186e5f9130269353dc)
-in the trainer environment without changing the SDK packages:
+Neuron SDK 2.34.0 includes both GDN kernels used by the trainer. Verify
+the active environment before launching:
 
 ```bash
-python -m pip install --no-deps 'https://github.com/aws-neuron/nki-library/archive/ad2f1b921d8e5949fa3b9a186e5f9130269353dc.tar.gz'
 python -c 'from nkilib.experimental.gdn import gdn_cte, gdn_cte_bwd'
 ```
 
@@ -40,7 +37,7 @@ within a sequence. Use one document per sequence if you need isolation. See the
 [checkpoint guide](../../../docs/checkpoint.md) for overriding the HF checkpoint
 location or resuming a previous run.
 
-On SDK 2.33.1, Neuron process groups keep their initial timeout; PyTorch's
+Neuron process groups keep their initial timeout; PyTorch's
 post-warmup timeout update only affects backends that implement it.
 
 Use `python -m pytest torchtitan_neuron/tests/models/qwen3_8` on a
@@ -58,7 +55,7 @@ affine transition and additive state per local value head. The backward pass
 combines terminal cotangents in reverse sequence order. Local grouping of key
 and value heads follows TP. CP1 retains the zero-entry Schur kernel.
 
-The pinned NKI backward kernel accepts up to 49,152 local tokens at head width
+The SDK's GDN backward kernel accepts up to 49,152 local tokens at head width
 128. For example, CP2 at 65,536 global tokens fits that kernel limit. Total
 model memory and the full-attention backend also determine usable length.
 
