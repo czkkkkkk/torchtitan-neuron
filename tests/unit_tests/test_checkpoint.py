@@ -1,8 +1,9 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
 #
-# This source code is licensed under the BSD-style license found in the
-# LICENSE file in the root directory of this source tree.
+# Modifications Copyright (c) Amazon.com, Inc. or its affiliates. All Rights Reserved.
+#
+# Licensed under the BSD-3-Clause license.
 
 import os
 import shutil
@@ -168,7 +169,13 @@ class TestCheckpointManager(unittest.TestCase):
         shutil.rmtree(self.base_temp_dir)
         time.sleep(0.1)
 
-    def fake_save(self, state_dict: dict, checkpoint_id: str, storage_writer=None):
+    def fake_save(
+        self,
+        state_dict: dict,
+        checkpoint_id: str,
+        storage_writer=None,
+        process_group=None,
+    ):
         os.makedirs(checkpoint_id, exist_ok=True)
         sd_to_save = {}
         for key, val in state_dict.items():
@@ -178,7 +185,7 @@ class TestCheckpointManager(unittest.TestCase):
                 sd_to_save[key] = val
         torch.save(sd_to_save, os.path.join(checkpoint_id, "state_dict.pt"))
 
-    def fake_load(self, states: dict, checkpoint_id=None):
+    def fake_load(self, states: dict, checkpoint_id=None, process_group=None):
         path = os.path.join(checkpoint_id, "state_dict.pt")
         loaded = torch.load(path, weights_only="False")
         for key, val in loaded.items():
@@ -217,6 +224,36 @@ class TestCheckpointManager(unittest.TestCase):
         self.assertTrue(torch.equal(self.model_part.weight, w0))
         self.assertTrue(torch.equal(self.model_part.bias, b0))
         self.assertTrue(torch.equal(self.optimizers._fake_param, p0))
+        manager.close()
+
+    @mock.patch("torch.distributed.get_rank", return_value=0)
+    @mock.patch("torchtitan.components.checkpoint.dcp.save")
+    @mock.patch("torchtitan.components.checkpoint.dcp.load")
+    @mock.patch("torch.distributed.get_backend", return_value="nccl")
+    @mock.patch("torch.distributed.is_initialized", return_value=True)
+    def test_sync_save_and_load_use_the_gloo_group(
+        self, mock_initialized, mock_backend, mock_load, mock_save, mock_rank
+    ):
+        mock_save.side_effect = self.fake_save
+        mock_load.side_effect = self.fake_load
+        manager = CheckpointManager(
+            dataloader=self.data_loader,
+            model_parts=self.model_parts,
+            optimizers=self.optimizers,
+            lr_schedulers=self.lr_schedulers,
+            states=self.states,
+            config=self.trainer_config.checkpoint,
+            sd_adapter=None,
+            base_folder=self.trainer_config.dump_folder,
+        )
+        manager.save(curr_step=1)
+        manager.load(step=1)
+        # "pg" is what the patched dist.new_group returns.
+        self.assertEqual(
+            torch.distributed.new_group.call_args.kwargs, {"backend": "gloo"}
+        )
+        self.assertEqual(mock_save.call_args.kwargs["process_group"], "pg")
+        self.assertEqual(mock_load.call_args.kwargs["process_group"], "pg")
         manager.close()
 
     @mock.patch("torch.distributed.get_rank", return_value=0)
@@ -757,7 +794,12 @@ class TestCheckpointManager(unittest.TestCase):
     @mock.patch("torchtitan.components.checkpoint.dcp.load")
     @mock.patch("torchtitan.components.checkpoint.dcp.save")
     def test_verify_prefix(self, mock_save, mock_load, mock_rank):
-        def fake_save(state_dict: dict, checkpoint_id: str, storage_writer=None):
+        def fake_save(
+            state_dict: dict,
+            checkpoint_id: str,
+            storage_writer=None,
+            process_group=None,
+        ):
             self.assertIn("bias", state_dict)
             self.assertIn("weight", state_dict)
             # No model prefix
@@ -769,7 +811,7 @@ class TestCheckpointManager(unittest.TestCase):
                 self.assertNotIn("optimizer", state_dict)
             return
 
-        def fake_load(state_dict: dict, checkpoint_id=None):
+        def fake_load(state_dict: dict, checkpoint_id=None, process_group=None):
             self.assertIn("bias", state_dict)
             self.assertIn("weight", state_dict)
             # No model prefix

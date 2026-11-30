@@ -111,6 +111,13 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
         comm: CommConfig = field(default_factory=CommConfig)
         validator: Validator.Config = field(default_factory=Validator.Config)
         debug: DebugConfig = field(default_factory=DebugConfig)
+        mxfp8_matmul_configs: str | None = None
+        """Path of a tuned-config JSON for the Neuron MXFP8 matmul kernels (nkilib
+        ``matmul_mxfp8``), as produced for this run by the NeuronAgenticDevelopment
+        skill ``neuron-nki-mxfp8-matmul-config-tuning``. The trainer hands it to every
+        MXFP8 linear, and torchao's NKI ops pass the matching entry to the kernel; shapes
+        without an entry use the kernel's own tiling. None (default) leaves every call
+        to the kernel. Must be readable on every rank."""
         override: OverrideConfig = field(default_factory=OverrideConfig)
         loss: BaseLoss.Config = field(default_factory=BaseLoss.Config)
 
@@ -294,6 +301,10 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
         model_config.update_from_config(
             config=config,
         )
+        if config.mxfp8_matmul_configs:
+            from torchtitan.components.quantization.mx import set_mxfp8_tuned_configs
+
+            set_mxfp8_tuned_configs(model_config, config.mxfp8_matmul_configs)
         self.model_config = model_config
 
         # Apply overrides to the full config tree, before any component is
@@ -634,10 +645,7 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
         config = self.config
         world_size = dist_utils.init_distributed(
             config.comm,
-            # DCP exchanges Python load plans on the world group. Keep that
-            # host metadata on Gloo, including when Neuron cores are permuted.
-            enable_cpu_backend=config.training.enable_cpu_offload
-            or (self.device.type == "neuron" and config.checkpoint.enable),
+            enable_cpu_backend=config.training.enable_cpu_offload,
             base_folder=config.dump_folder,
         )
 
@@ -846,8 +854,9 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
         # All-reduce to get global token count across DP ranks
         # Move to GPU for distributed communication
         if parallel_dims.dp_enabled:
-            global_valid_tokens = dist_utils.dist_sum_batch_tokens(
-                local_valid_tokens.to(self.device), parallel_dims
+            batch_mesh = parallel_dims.get_mesh("batch")
+            global_valid_tokens = dist_utils.dist_sum(
+                local_valid_tokens.to(self.device), batch_mesh
             )
         else:
             global_valid_tokens = float(local_valid_tokens.item())
@@ -869,8 +878,11 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
             accumulated_losses.append(loss.detach())
 
         with sl.log_trace_span("optim"):
+            params = [p for m in self.model_parts for p in m.parameters()]
+            if parallel_dims.tp_enabled:
+                dist_utils.sync_tp_replicate_grads(params)
             grad_norm = dist_utils.clip_grad_norm_(
-                [p for m in self.model_parts for p in m.parameters()],
+                params,
                 self.config.training.max_norm,
                 foreach=True,
                 pp_mesh=parallel_dims.get_optional_mesh("pp"),

@@ -91,6 +91,9 @@ configuration, 8 MiB avoids scheduling unnecessary transfer iterations.
 
 Set the flag on every rank. Recalculate the bound if you change the batch, sequence
 length, precision, or parallelism: an undersized value can omit required transfers.
+The bound is local tokens * min(top_k, local experts) * hidden size * element bytes,
+so the same shape with two local experts per rank needs 16 MiB. neuron_ep rejects a
+smaller value.
 
 ## 4. Launch once on each node
 

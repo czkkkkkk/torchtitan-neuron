@@ -17,10 +17,19 @@ import unittest.mock
 
 import torch
 
-from torchtitan.distributed.neuron_ep import gmm_align
+from torchtitan.distributed.neuron_ep import (
+    gmm_align,
+)
+from torchtitan.models.common.moe import GroupedExperts
 from torchtitan.models.common.token_dispatcher import (
     NeuronEPDispatchMetadata,
     NeuronEPTokenDispatcher,
+)
+
+
+from .neuron_ep_test_utils import (
+    packed_permute_reference,
+    packed_unpermute_reference,
 )
 
 
@@ -60,6 +69,62 @@ def setUpModule():  # noqa: N802
     unittest.addModuleCleanup(patcher.stop)
 
 
+def _repeat_interleave_regroup_reference(
+    recv_expert_counts_Ee: torch.Tensor,
+    recv_capacity: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Original CPU construction used as the correctness oracle."""
+    counts_Ee = recv_expert_counts_Ee.to(torch.int64)
+    source_totals_E = counts_Ee.sum(dim=1)
+    source_starts_E = source_totals_E.cumsum(dim=0) - source_totals_E
+    input_starts_Ee = source_starts_E.unsqueeze(1) + counts_Ee.cumsum(dim=1) - counts_Ee
+
+    segment_lens = counts_Ee.t().reshape(-1)
+    input_starts = input_starts_Ee.t().reshape(-1)
+    active_rows = segment_lens.sum()
+    tail_rows = segment_lens.new_tensor(recv_capacity) - active_rows
+    segment_lens = torch.cat((segment_lens, tail_rows.reshape(1)))
+    input_starts = torch.cat((input_starts, active_rows.reshape(1)))
+    output_starts = segment_lens.cumsum(dim=0) - segment_lens
+    segment_ids = torch.arange(segment_lens.shape[0]).repeat_interleave(
+        segment_lens,
+        output_size=recv_capacity,
+    )
+    regroup_indices = (
+        input_starts[segment_ids]
+        + torch.arange(recv_capacity)
+        - output_starts[segment_ids]
+    ).to(torch.int32)
+    bwmm_counts = counts_Ee.sum(dim=0)
+    bwmm_counts[-1] += tail_rows
+    return regroup_indices, bwmm_counts.to(torch.int32)
+
+
+def _direct_regroup_builder_reference(
+    recv_expert_counts_Ee: torch.Tensor,
+    recv_capacity: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Direct segment writer matching the dedicated NKI kernel contract."""
+    counts = recv_expert_counts_Ee.to(torch.int64)
+    source_totals = counts.sum(dim=1)
+    source_starts = source_totals.cumsum(dim=0) - source_totals
+    input_starts = source_starts.unsqueeze(1) + counts.cumsum(dim=1) - counts
+
+    segments = []
+    for expert in range(counts.shape[1]):
+        for source in range(counts.shape[0]):
+            start = int(input_starts[source, expert])
+            length = int(counts[source, expert])
+            segments.append(torch.arange(start, start + length))
+    active_rows = int(counts.sum())
+    segments.append(torch.arange(active_rows, recv_capacity))
+    regroup_indices = torch.cat(segments).to(torch.int32)
+
+    bwmm_counts = counts.sum(dim=0)
+    bwmm_counts[-1] += recv_capacity - active_rows
+    return regroup_indices, bwmm_counts.to(torch.int32)
+
+
 class TestWireMeshesValidation(unittest.TestCase):
     def test_accepts_sp(self):
         """TP/SP is supported: wire_meshes records the SP coordinates."""
@@ -77,6 +142,24 @@ class TestWireMeshesValidation(unittest.TestCase):
         ep_mesh.size.return_value = 4
         with self.assertRaisesRegex(ValueError, "divisible"):
             disp.wire_meshes(ep_mesh=ep_mesh, tp_mesh=None)
+
+    def test_grouped_mm_experts_reject_multiple_local_experts(self):
+        experts = GroupedExperts(
+            GroupedExperts.Config(
+                dim=8,
+                hidden_dim=16,
+                num_experts=4,
+                token_dispatcher=NeuronEPTokenDispatcher.Config(
+                    num_experts=4, top_k=2
+                ),
+            )
+        )
+        ep_mesh = unittest.mock.MagicMock()
+        ep_mesh.size.return_value = 2
+        parallel_dims = unittest.mock.MagicMock()
+        parallel_dims.get_optional_mesh.side_effect = {"ep": ep_mesh, "tp": None}.get
+        with self.assertRaisesRegex(ValueError, "BWMMGroupedExperts"):
+            experts.parallelize(parallel_dims)
 
 
 class TestEP1Fallback(unittest.TestCase):
@@ -132,14 +215,7 @@ def _make_compact_dispatcher(
 
 
 class TestOptimizedCompactTransmission(unittest.TestCase):
-    """Compact (variable-count) dispatch for num_local_experts == 1.
-
-    Sends only real per-destination rows and receives them at cumulative source
-    offsets in an FSDP/global-token-bound capacity buffer.
-
-    Requires nle == 1 (EP == num_experts): only then are the kernel's per-source
-    recv_counts also per-(source, expert), which the expert buffer needs.
-    """
+    """Compact variable-count dispatch with expert-major receives."""
 
     def test_packed_capacity_matches_fsdp_batch_sequence_bound(self):
         batch_size = 2
@@ -172,7 +248,21 @@ class TestOptimizedCompactTransmission(unittest.TestCase):
         ]
         self.assertEqual(capacities, [num_local_tokens * ep_size] * 4)
 
-    def test_capacity_override_retains_per_source_semantics(self):
+    def test_packed_capacity_uses_min_top_k_nle(self):
+        local_tokens, ep_size = 256, 8
+        capacities = [
+            _make_compact_dispatcher(ep_size * nle, 4, ep_size)._packed_capacity(
+                local_tokens, ep_size, nle
+            )
+            for nle in (1, 2, 4, 8)
+        ]
+        global_tokens = local_tokens * ep_size
+        self.assertEqual(
+            capacities,
+            [global_tokens, 2 * global_tokens, 4 * global_tokens, 4 * global_tokens],
+        )
+
+    def test_capacity_override_retains_per_source_per_expert_semantics(self):
         ep_size = 8
         disp = _make_compact_dispatcher(
             ep_size,
@@ -181,6 +271,21 @@ class TestOptimizedCompactTransmission(unittest.TestCase):
             capacity_per_expert=1024,
         )
         self.assertEqual(disp._packed_capacity(1024, ep_size, 1), ep_size * 1024)
+
+    def test_capacity_override_uses_min_top_k_local_experts(self):
+        local_tokens = capacity_per_choice = 1024
+        ep_size, top_k, num_local_experts = 8, 4, 8
+        disp = _make_compact_dispatcher(
+            ep_size * num_local_experts,
+            top_k,
+            ep_size,
+            capacity_per_expert=capacity_per_choice,
+        )
+        self.assertEqual(
+            disp._packed_capacity(local_tokens, ep_size, num_local_experts),
+            ep_size * min(top_k, num_local_experts) * capacity_per_choice,
+        )
+
 
     def test_capacity_override_rejects_truncating_bound(self):
         ep_size = 8
@@ -228,7 +333,7 @@ class TestOptimizedCompactTransmission(unittest.TestCase):
             token_indices_experts_sorted_N=torch.empty(0, dtype=torch.int64),
             topk_scores_experts_sorted_N=torch.empty(0),
             packed_source_indices_N=torch.empty(0, dtype=torch.int32),
-            send_counts_1E=torch.zeros(1, ep_size, dtype=torch.int32),
+            send_counts_Ee=torch.zeros(ep_size, 1, dtype=torch.int32),
             recv_counts_1E=torch.zeros(1, ep_size, dtype=torch.int32),
             compact_capacity=capacity,
         )
@@ -402,15 +507,309 @@ class TestOptimizedCompactTransmission(unittest.TestCase):
                     expected[t] += scores[o][t, kk] * expert_fn(x[o][t], g)
             torch.testing.assert_close(out[o], expected, rtol=1e-4, atol=1e-4)
 
-    def test_compact_rejects_nle_gt_1(self):
-        disp = _make_compact_dispatcher(num_experts=128, top_k=8, ep_size=64)  # nle=2
-        T = 16
-        x = torch.randn(T, 8)
-        ids = torch.stack([torch.randperm(128)[:8] for _ in range(T)])
-        scores = torch.rand(T, 8)
-        counts = _counts_from_ids(ids, 128)
-        with self.assertRaisesRegex(ValueError, "num_local_experts == 1"):
-            disp.dispatch(x, scores, ids, counts)
+    def test_compact_nle_gt1_send_table_groups_each_destination_by_expert(self):
+        ep_size, nle = 8, 2
+        num_experts = ep_size * nle
+        top_k, tokens = 4, 12
+        n = tokens * top_k
+        disp = _make_compact_dispatcher(num_experts, top_k, ep_size)
+        ids = torch.stack([torch.randperm(num_experts)[:top_k] for _ in range(tokens)])
+
+        send_counts, packed = disp._build_compact_send_table(
+            ids,
+            n,
+            ep_size,
+            nle,
+        )
+
+        flat_ids = ids.reshape(-1)
+        self.assertEqual(int(send_counts.sum()), n)
+        torch.testing.assert_close(
+            send_counts,
+            _counts_from_ids(ids, num_experts).view(ep_size, nle).to(torch.int32),
+            rtol=0,
+            atol=0,
+        )
+        torch.testing.assert_close(
+            packed,
+            torch.argsort(flat_ids, stable=True).to(torch.int32),
+            rtol=0,
+            atol=0,
+        )
+
+    def test_compact_nle_gt1_regroup_indices_preserve_capacity_and_tail(self):
+        recv_expert_counts = torch.tensor(
+            [
+                [2, 1],
+                [0, 3],
+                [1, 2],
+            ],
+            dtype=torch.int32,
+        )
+        capacity = int(recv_expert_counts.sum()) + 4
+        indices, expert_counts = _direct_regroup_builder_reference(
+            recv_expert_counts, capacity
+        )
+
+        source_major = torch.arange(capacity)
+        expert_major = source_major[indices.to(torch.int64)]
+        # Source-major segments:
+        # s0=[e0:0,1 | e1:2], s1=[e1:3,4,5], s2=[e0:6 | e1:7,8].
+        expected = torch.tensor([0, 1, 6, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12])
+        torch.testing.assert_close(expert_major, expected)
+        torch.testing.assert_close(
+            expert_counts,
+            torch.tensor([3, 10], dtype=torch.int32),
+        )
+        self.assertEqual(sorted(indices.tolist()), list(range(capacity)))
+
+    def test_compact_nle_gt1_regroup_builder_matches_repeat_interleave(self):
+        exact_shape_counts = torch.full((64, 2), 512, dtype=torch.int32)
+        cases = [
+            (
+                "empty_segments_and_duplicate_starts",
+                torch.tensor(
+                    [[0, 2], [3, 0], [0, 1], [4, 0]],
+                    dtype=torch.int32,
+                ),
+                14,
+            ),
+            (
+                "all_empty_with_tail",
+                torch.zeros((8, 2), dtype=torch.int32),
+                128,
+            ),
+            (
+                "nonzero_tail",
+                torch.tensor(
+                    [[2, 1], [0, 3], [1, 2]],
+                    dtype=torch.int32,
+                ),
+                13,
+            ),
+            (
+                "ep64_nle2_recv_capacity_65536",
+                exact_shape_counts,
+                65536,
+            ),
+        ]
+
+        for name, recv_expert_counts, capacity in cases:
+            with self.subTest(name=name):
+                expected_indices, expected_counts = (
+                    _repeat_interleave_regroup_reference(
+                        recv_expert_counts,
+                        capacity,
+                    )
+                )
+                actual_indices, actual_counts = _direct_regroup_builder_reference(
+                    recv_expert_counts,
+                    capacity,
+                )
+                torch.testing.assert_close(actual_indices, expected_indices)
+                torch.testing.assert_close(actual_counts, expected_counts)
+                self.assertEqual(
+                    sorted(actual_indices.tolist()),
+                    list(range(capacity)),
+                )
+                self.assertGreaterEqual(int(actual_indices.min()), 0)
+                self.assertLess(int(actual_indices.max()), capacity)
+
+    def test_compact_nle_gt1_dispatch_combine_roundtrip(self):
+        from torchtitan.distributed.neuron_ep import api
+
+        torch.manual_seed(4)
+        ep_size, nle = 8, 2
+        num_experts = ep_size * nle
+        top_k, tokens, hidden = 4, 12, 8
+        disp = _make_compact_dispatcher(num_experts, top_k, ep_size)
+        x = torch.randn(tokens, hidden, requires_grad=True)
+        scores = torch.rand(tokens, top_k, requires_grad=True)
+        ids = torch.stack([torch.randperm(num_experts)[:top_k] for _ in range(tokens)])
+        counts = _counts_from_ids(ids, num_experts)
+        with (
+            unittest.mock.patch.object(
+                api, "_packed_permute_a2av_kernel", packed_permute_reference
+            ),
+            unittest.mock.patch.object(
+                api, "_packed_unpermute_a2av_kernel", packed_unpermute_reference
+            ),
+        ):
+            routed, local_counts, metadata = disp.dispatch(x, scores, ids, counts)
+            expert_scales = torch.repeat_interleave(
+                torch.arange(1, nle + 1, dtype=routed.dtype),
+                local_counts.to(torch.int64),
+            ).reshape(-1, 1)
+            output = disp.combine(
+                routed * expert_scales,
+                metadata,
+                x,
+                num_local_tokens_after_padding=tokens,
+                local_seq_len_after_padding=tokens,
+            )
+            upstream = (
+                torch.arange(tokens * hidden, dtype=x.dtype).reshape(tokens, hidden)
+                / 16
+            )
+            output.backward(upstream)
+
+        self.assertEqual(local_counts.shape, (nle,))
+        self.assertEqual(int(local_counts.sum()), routed.shape[0])
+        self.assertIsNotNone(metadata.regroup_indices_C)
+        torch.testing.assert_close(
+            metadata.send_counts_Ee, counts.view(ep_size, nle).to(torch.int32)
+        )
+        self.assertIsNotNone(metadata.packed_source_indices_N)
+        scales = ((ids % nle) + 1).to(x.dtype)
+        expected = (
+            x.detach().unsqueeze(1)
+            * scores.detach().unsqueeze(-1)
+            * scales.unsqueeze(-1)
+        ).sum(dim=1)
+        torch.testing.assert_close(output, expected, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(
+            x.grad, upstream * (scores.detach() * scales).sum(1, keepdim=True)
+        )
+        torch.testing.assert_close(
+            scores.grad, (upstream * x.detach()).sum(1, keepdim=True) * scales
+        )
+
+    def _nle_gt1_roundtrip(self, ep_size, nle, *, wrap=None, seed=4):
+        """dispatch -> scaled experts -> combine -> backward at NLE > 1 on the CPU
+        references, recording every packed dispatch call.
+
+        ``wrap`` wraps the dispatch-to-combine region (for activation checkpointing).
+        Returns the permute calls as (kwargs, returned regroup indices) pairs.
+        """
+        from torchtitan.distributed.neuron_ep import api
+
+        torch.manual_seed(seed)
+        num_experts = ep_size * nle
+        top_k, tokens, hidden = 4, 12, 8
+        disp = _make_compact_dispatcher(num_experts, top_k, ep_size)
+        x = torch.randn(tokens, hidden, requires_grad=True)
+        scores = torch.rand(tokens, top_k, requires_grad=True)
+        ids = torch.stack([torch.randperm(num_experts)[:top_k] for _ in range(tokens)])
+        counts = _counts_from_ids(ids, num_experts)
+        calls = []
+
+        def recording_permute(*args, **kwargs):
+            result = packed_permute_reference(*args, **kwargs)
+            calls.append((kwargs, result[3]))
+            return result
+
+        def region(x, scores):
+            routed, local_counts, metadata = disp.dispatch(x, scores, ids, counts)
+            expert_scales = torch.repeat_interleave(
+                torch.arange(1, nle + 1, dtype=routed.dtype),
+                local_counts.to(torch.int64),
+            ).reshape(-1, 1)
+            return disp.combine(
+                routed * expert_scales,
+                metadata,
+                x,
+                num_local_tokens_after_padding=tokens,
+                local_seq_len_after_padding=tokens,
+            )
+
+        with (
+            unittest.mock.patch.object(
+                api, "_packed_permute_a2av_kernel", recording_permute
+            ),
+            unittest.mock.patch.object(
+                api, "_packed_unpermute_a2av_kernel", packed_unpermute_reference
+            ),
+        ):
+            output = (wrap or (lambda f, *a: f(*a)))(region, x, scores)
+            upstream = (
+                torch.arange(tokens * hidden, dtype=x.dtype).reshape(tokens, hidden)
+                / 16
+            )
+            output.backward(upstream)
+
+        scales = ((ids % nle) + 1).to(x.dtype)
+        expected = (
+            x.detach().unsqueeze(1)
+            * scores.detach().unsqueeze(-1)
+            * scales.unsqueeze(-1)
+        ).sum(dim=1)
+        torch.testing.assert_close(output, expected, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(
+            x.grad, upstream * (scores.detach() * scales).sum(1, keepdim=True)
+        )
+        torch.testing.assert_close(
+            scores.grad, (upstream * x.detach()).sum(1, keepdim=True) * scales
+        )
+        return calls
+
+    def test_compact_nle_gt1_combine_backward_reuses_dispatch_permutation(self):
+        """The combine's backward dispatch is given the forward dispatch's regroup
+        permutation (the same tensor), and the forward dispatch builds it."""
+        calls = self._nle_gt1_roundtrip(8, 2)
+        self.assertEqual(len(calls), 2)
+        (forward_kwargs, forward_indices), (backward_kwargs, _) = calls
+        self.assertNotIn("regroup_indices_C", forward_kwargs)
+        self.assertIs(backward_kwargs["regroup_indices_C"], forward_indices)
+
+    def test_compact_nle_gt1_reused_permutation_under_activation_checkpointing(self):
+        """Under full and selective activation checkpointing the combine's backward
+        dispatch is given the permutation of the recomputed forward dispatch."""
+        from torch.utils.checkpoint import checkpoint
+
+        from torchtitan.distributed.activation_checkpoint import SelectiveAC
+
+        class Region(torch.nn.Module):
+            def __init__(self, fn):
+                super().__init__()
+                self.fn = fn
+
+            def forward(self, x, scores):
+                return self.fn(x, scores)
+
+        def full_ac(fn, *args):
+            return checkpoint(fn, *args, use_reentrant=False)
+
+        def selective_ac(fn, *args):
+            policy = SelectiveAC(SelectiveAC.Config())
+            return policy._wrap_block(Region(fn), base_fqn="layers.0")(*args)
+
+        for name, wrap in (("full", full_ac), ("selective", selective_ac)):
+            with self.subTest(ac=name):
+                calls = self._nle_gt1_roundtrip(8, 2, wrap=wrap)
+                # Forward, recomputed forward, then the combine's backward dispatch.
+                self.assertEqual(len(calls), 3)
+                (_, forward), (recompute_kwargs, recomputed), (backward, _) = calls
+                self.assertNotIn("regroup_indices_C", recompute_kwargs)
+                torch.testing.assert_close(recomputed, forward, rtol=0, atol=0)
+                self.assertIs(backward["regroup_indices_C"], recomputed)
+
+    def test_compact_nle_gt1_above_packed_routing_limit_uses_send_table(self):
+        """With more than 128 global experts, dispatch builds the send routing with
+        the torch send table, not the packed routing kernel, and still round-trips."""
+        from torchtitan.models.common import token_dispatcher
+
+        with unittest.mock.patch.object(
+            token_dispatcher,
+            "build_packed_source_indices",
+            side_effect=AssertionError("packed routing kernel used above 128 experts"),
+        ):
+            calls = self._nle_gt1_roundtrip(8, 32)
+        self.assertEqual(len(calls), 2)
+        self.assertIs(calls[1][0]["regroup_indices_C"], calls[0][1])
+
+    def test_routing_count_check_rejects_counts_that_are_not_the_id_histogram(self):
+        disp = _make_compact_dispatcher(16, 2, 8)
+        ids = torch.tensor([[0, 0], [1, 2]])
+        # A token routed twice to expert 0 counts once in the router's token counts.
+        counts = torch.zeros(16, dtype=torch.int64)
+        counts[[0, 1, 2]] = 1
+        with unittest.mock.patch.dict(
+            "os.environ", {"TORCHTITAN_NEURON_EP_CHECK_ROUTING_COUNTS": "1"}
+        ):
+            with self.assertRaisesRegex(ValueError, "histogram"):
+                disp._build_packed_routing(ids, counts)
+            counts[0] = 2
+            disp._build_packed_routing(ids, counts)
 
     def test_ep_below_kernel_minimum_is_rejected(self):
         ep_size = 4
@@ -433,6 +832,36 @@ class TestOptimizedCompactTransmission(unittest.TestCase):
         counts = _counts_from_ids(ids, ep_size)
         with self.assertRaisesRegex(ValueError, "complete four-rank"):
             disp.dispatch(x, scores, ids, counts)
+
+    def _dispatch_with_block_size(self, block_bytes, num_experts):
+        """Dispatch 4 tokens of 8 bf16 values at EP8 with the given per-peer bound."""
+        ep_size, top_k, T, hidden = 8, 2, 4, 8
+        with unittest.mock.patch.dict(
+            "os.environ", {"NEURON_RT_DBG_MAX_A2AV_BLOCK_SIZE": str(block_bytes)}
+        ):
+            disp = _make_compact_dispatcher(num_experts, top_k, ep_size)
+        x = torch.randn(T, hidden, dtype=torch.bfloat16)
+        ids = torch.stack([torch.randperm(num_experts)[:top_k] for _ in range(T)])
+        scores = torch.rand(T, top_k)
+        counts = _counts_from_ids(ids, num_experts)
+        with unittest.mock.patch.object(
+            disp, "_dispatch_compact", return_value="dispatched"
+        ):
+            return disp.dispatch(x, scores, ids, counts)
+
+    def test_a2av_block_size_below_per_peer_payload_is_rejected(self):
+        # Two local experts: a peer can receive 4 tokens * 2 rows * 8 * 2 bytes.
+        with self.assertRaisesRegex(ValueError, "at least 128"):
+            self._dispatch_with_block_size(127, num_experts=16)
+
+    def test_a2av_block_size_covering_per_peer_payload_is_accepted(self):
+        self.assertEqual(
+            self._dispatch_with_block_size(128, num_experts=16), "dispatched"
+        )
+        # One local expert halves the bound.
+        self.assertEqual(
+            self._dispatch_with_block_size(64, num_experts=8), "dispatched"
+        )
 
 
 class TestSequenceParallelCombine(unittest.TestCase):
@@ -535,10 +964,10 @@ class TestSequenceParallelCombineEPPath(unittest.TestCase):
     regression to ``torch.zeros_like(x_TD)`` + raw local indices would not be caught
     without this.
 
-    The packed NKI dispatch and combine kernels are replaced with CPU stubs:
-    dispatch packs this rank's rows by destination, and combine restores their
-    original order. That leaves the index/scatter logic under test without
-    needing Trainium or ``torch_neuronx``. ``ep_mesh`` / ``_ep_ranks`` are set
+    The packed NKI kernels are replaced with CPU loopback references while the
+    production autograd wrappers and dispatcher execute normally. Dispatch returns
+    expert-major rows and combine restores the origin order. This exercises scatter
+    without needing Trainium or ``torch_neuronx``. ``ep_mesh`` / ``_ep_ranks`` are set
     directly rather than through ``wire_meshes``, which would call
     ``build_ep_replica_group_ranks`` (needs
     ``torch_neuronx.distributed.mesh_registry``).
@@ -562,7 +991,6 @@ class TestSequenceParallelCombineEPPath(unittest.TestCase):
             sp_rank=sp_rank,
         )
         t_local = B * local_L
-        n = t_local * top_k
         x_TD = torch.randn(t_local, D)
         scores_TK = torch.rand(t_local, top_k)
         ids_TK = torch.stack(
@@ -570,49 +998,14 @@ class TestSequenceParallelCombineEPPath(unittest.TestCase):
         )
         counts_E = _counts_from_ids(ids_TK, num_experts)
 
-        mod = "torchtitan.models.common.token_dispatcher"
-
-        def fake_dispatch_compact(
-            routed_ND,
-            packed_source_indices_N,
-            send_cnt_1E,
-            recv_capacity,
-            _ranks,
-        ):
-            recv = routed_ND.new_zeros((recv_capacity, routed_ND.shape[-1]))
-            counts = send_cnt_1E.clone()
-            offset = 0
-            for d in range(ep_size):
-                for j in range(int(send_cnt_1E[0, d])):
-                    recv[offset + j] = routed_ND[
-                        int(packed_source_indices_N[offset + j])
-                    ]
-                offset += int(send_cnt_1E[0, d])
-            return recv, counts
-
-        def fake_unpermute(
-            output_RD,
-            packed_source_indices_N,
-            send_cnt_1E,
-            _rc,
-            _ranks,
-        ):
-            assert packed_source_indices_N is not None
-            out = output_RD.new_zeros((n, output_RD.shape[-1]))
-            offset = 0
-            for d in range(ep_size):
-                for j in range(int(send_cnt_1E[0, d])):
-                    out[int(packed_source_indices_N[offset + j])] = output_RD[
-                        offset + j
-                    ]
-                offset += int(send_cnt_1E[0, d])
-            return out
-
+        from torchtitan.distributed.neuron_ep import api
         with (
-            unittest.mock.patch(
-                f"{mod}.permute_a2av_dispatch_compact", fake_dispatch_compact
+            unittest.mock.patch.object(
+                api, "_packed_permute_a2av_kernel", packed_permute_reference
             ),
-            unittest.mock.patch(f"{mod}.unpermute_a2av_combine_packed", fake_unpermute),
+            unittest.mock.patch.object(
+                api, "_packed_unpermute_a2av_kernel", packed_unpermute_reference
+            ),
         ):
             routed_RD, _counts_e, md = disp.dispatch(x_TD, scores_TK, ids_TK, counts_E)
             out = disp.combine(
@@ -728,13 +1121,19 @@ class TestPackedSourceIndices(unittest.TestCase):
         )
         expected_capacity = dispatcher._packed_capacity(tokens, ep_size, 1)
 
-        def fake_permute(routed, vector, counts, capacity, ranks):
+        def fake_permute(routed, vector, counts, capacity, ranks, zero_tail=True):
+            self.assertTrue(zero_tail)
             torch.testing.assert_close(routed, inputs.repeat_interleave(top_k, dim=0))
             torch.testing.assert_close(counts.reshape(-1), expected_counts)
             torch.testing.assert_close(vector, expected_vector)
             self.assertEqual(capacity, expected_capacity)
             self.assertEqual(ranks, [list(range(ep_size))])
-            return routed.new_zeros((capacity, hidden)), expected_recv_counts
+            return (
+                routed.new_zeros((capacity, hidden)),
+                expected_recv_counts,
+                torch.tensor([capacity], dtype=torch.int32),
+                None,
+            )
 
         with unittest.mock.patch(
             "torchtitan.models.common.token_dispatcher.permute_a2av_dispatch_compact",
@@ -750,7 +1149,7 @@ class TestPackedSourceIndices(unittest.TestCase):
         )
         self.assertEqual(metadata.compact_capacity, expected_capacity)
         torch.testing.assert_close(metadata.packed_source_indices_N, expected_vector)
-        torch.testing.assert_close(metadata.send_counts_1E.reshape(-1), expected_counts)
+        torch.testing.assert_close(metadata.send_counts_Ee.reshape(-1), expected_counts)
         torch.testing.assert_close(metadata.recv_counts_1E, expected_recv_counts)
         torch.testing.assert_close(
             metadata.token_indices_experts_sorted_N, torch.arange(n) // top_k
@@ -868,10 +1267,26 @@ class TestPackedSourceIndices(unittest.TestCase):
             )
             output = torch.cat([x[order], x.new_zeros(capacity - x.shape[0], hidden)])
             metadata = torch.zeros(4, ep, dtype=torch.int64)
-            metadata[2] = counts[0] * hidden
-            return output, metadata.to(torch.uint32)
+            metadata[2] = counts.sum(dim=1) * hidden
+            return (
+                output,
+                metadata.to(torch.uint32),
+                counts.clone(),
+                torch.zeros(1, dtype=torch.int32),
+                torch.tensor([capacity], dtype=torch.int32),
+            )
 
-        def unpermute(output, packed_source_indices_N, counts, recv_counts, ranks):
+        def unpermute(
+            output,
+            packed_source_indices_N,
+            counts,
+            recv_counts,
+            ranks,
+            regroup_indices_C=None,
+            num_local_experts=1,
+        ):
+            self.assertIsNone(regroup_indices_C)
+            self.assertEqual(num_local_experts, 1)
             order = expected_order()
             self.assertIsNotNone(packed_source_indices_N)
             torch.testing.assert_close(

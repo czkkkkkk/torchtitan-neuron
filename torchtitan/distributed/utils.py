@@ -25,7 +25,7 @@ from spmd_types.checker import typecheck as spmd_typecheck
 from torch import distributed as dist
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor
-from torch.distributed.tensor.placement_types import Placement, Shard
+from torch.distributed.tensor.placement_types import Placement, Replicate, Shard
 
 from torchtitan.config import CommConfig, CompileConfig, DebugConfig
 from torchtitan.tools.logging import logger, warn_once
@@ -140,18 +140,6 @@ def dist_sum(
     return _dist_reduce(
         x, reduceOp=c10d.ReduceOp.SUM.name, mesh=mesh, extra_pg=extra_pg
     )
-
-
-def dist_sum_batch_tokens(
-    local_tokens: torch.Tensor, parallel_dims: ParallelDims
-) -> float:
-    """Count valid tokens across data replicas before CP splits each batch."""
-    if local_tokens.device.type == "neuron" and parallel_dims.cp_enabled:
-        # DP-only groups can stride across both TP and CP in a topology that
-        # Trainium cannot reduce. The loss mesh includes every CP copy of
-        # the unsharded batch, so each DP rank contributes exactly cp times.
-        return dist_sum(local_tokens, parallel_dims.get_mesh("loss")) / parallel_dims.cp
-    return dist_sum(local_tokens, parallel_dims.get_mesh("batch"))
 
 
 def dist_mean(
@@ -292,12 +280,6 @@ def set_determinism(
         # We just need to pass the world_mesh as the device_id is the only information
         # this API uses.
         torch.distributed.tensor._random.manual_seed(seed, parallel_dims.world_mesh)
-        if device.type == "neuron":
-            # DTensor assumes device index == global rank modulo local device
-            # count. Neuron workers may map ranks to cores for collective topology.
-            tracker = torch.distributed.tensor._random._rng_tracker
-            if tracker is not None:
-                tracker._device = device  # pyrefly: ignore [read-only]
 
 
 _batch_invariant_enabled: bool = False
@@ -565,19 +547,8 @@ def set_pg_timeouts(
         mesh.get_group()
         for mesh in parallel_dims.get_all_one_dimensional_meshes().values()
     ] + [None]
-    set_timeout = getattr(torch.distributed, "set_timeout", None)
-    if set_timeout is None:
-        # Stable Neuron SDK 2.33.1 ships the older c10d API. It updates
-        # supported backends (e.g. Gloo) but cannot retime Neuron collectives.
-        set_timeout = c10d._set_pg_timeout
-        if device_type == "neuron":
-            warn_once(
-                logger,
-                "This PyTorch version keeps the initial timeout for Neuron "
-                "collectives; the training timeout applies only to supported backends.",
-            )
     for group in groups:
-        set_timeout(timeout, group)
+        torch.distributed.set_timeout(timeout, group)
 
 
 def _compute_grouped_norm_sq(
@@ -717,6 +688,43 @@ def build_compiled_grad_clip(
     if compile_config.enable and "grad_clip" in compile_config.components:
         return CompiledGradClip(compile_config.backend)
     return None
+
+
+@torch.no_grad()
+def sync_tp_replicate_grads(
+    parameters: Iterable[torch.Tensor], tp_mesh_dim_name: str = "tp"
+) -> None:
+    """Broadcast the gradients of TP-Replicate parameters from TP rank 0.
+
+    FSDP reduces the gradient of each TP rank over that rank's own
+    data-parallel group. Different groups may sum in different orders, so
+    the TP replicas of a parameter can receive gradients that differ in
+    the last bits, and the optimizer then lets the replicas drift apart.
+    One flat broadcast per (TP group, dtype) makes them bitwise equal.
+    """
+    buckets: dict[tuple, list[torch.Tensor]] = {}
+    seen: set[int] = set()
+    for p in parameters:
+        grad = p.grad
+        if not isinstance(p, DTensor) or grad is None or id(p) in seen:
+            continue
+        seen.add(id(p))
+        names = p.device_mesh.mesh_dim_names or ()
+        if tp_mesh_dim_name not in names:
+            continue
+        tp_dim = names.index(tp_mesh_dim_name)
+        if not isinstance(p.placements[tp_dim], Replicate):
+            continue
+        group = p.device_mesh.get_group(tp_mesh_dim_name)
+        local = grad.to_local() if isinstance(grad, DTensor) else grad
+        buckets.setdefault((group, local.dtype), []).append(local)
+    for (group, _), grads in buckets.items():
+        flat = torch.cat([g.reshape(-1) for g in grads])
+        dist.broadcast(flat, src=dist.get_global_rank(group, 0), group=group)
+        offset = 0
+        for g in grads:
+            g.copy_(flat[offset : offset + g.numel()].view_as(g))
+            offset += g.numel()
 
 
 @torch.no_grad()

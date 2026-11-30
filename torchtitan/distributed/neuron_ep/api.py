@@ -117,14 +117,28 @@ def _packed_lnc2_grid(logical_neuron_cores: int) -> tuple[int]:
     return (logical_neuron_cores,)
 
 
+def _zero_tail_kwargs(zero_tail):
+    """The ``zero_tail`` option, passed only when off so default calls are unchanged."""
+    return {} if zero_tail else {"zero_tail": False}
+
+
 def _packed_permute_a2av_kernel(
     hidden_states_NH,
     packed_source_indices_N,
-    send_counts_1E,
+    send_counts_Ee,
     recv_capacity,
     ep_ranks,
+    zero_tail=True,
+    regroup_indices_C=None,
 ):
-    """Call packed dispatch, returning ``[C,H]`` data and A2AV metadata."""
+    """Return expert-major data, A2AV metadata, counts, inverse indices, and padding.
+
+    Without ``zero_tail`` the rows past the receive count are undefined after the last
+    partial 128-row tile. ``regroup_indices_C`` is the permutation of an earlier
+    dispatch with the same send counts; the kernel then reuses it instead of building
+    it, and returns placeholders for the indices and padded counts.
+    """
+    reuse_kwargs = {} if regroup_indices_C is None else {"given_regroup_indices": regroup_indices_C}
     from nki.collectives import ReplicaGroup
     from nkilib.experimental.collectives.a2av_train import permute_a2av
     from torch_neuronx.nki_hop import wrap_nki
@@ -132,10 +146,13 @@ def _packed_permute_a2av_kernel(
     grid = _packed_lnc2_grid(_resolve_lnc())
     return wrap_nki(permute_a2av)[grid](
         hidden_states=hidden_states_NH,
-        send_counts=send_counts_1E,
+        packed_source_indices=packed_source_indices_N,
+        send_counts=send_counts_Ee,
         recv_capacity=int(recv_capacity),
         replica_group=ReplicaGroup(ep_ranks),
-        packed_source_indices=packed_source_indices_N,
+        graph_owned_buffers=torch.compiler.is_compiling(),
+        **_zero_tail_kwargs(zero_tail),
+        **reuse_kwargs,
     )
 
 
@@ -158,6 +175,8 @@ def _packed_unpermute_a2av_kernel(
     send_counts_1E,
     recv_counts_1E,
     ep_ranks,
+    regroup_indices_C=None,
+    num_local_experts=1,
 ):
     """Call packed combine, returning rows in original ``[N,H]`` order."""
     from nki.collectives import ReplicaGroup
@@ -167,118 +186,211 @@ def _packed_unpermute_a2av_kernel(
     grid = _packed_lnc2_grid(_resolve_lnc())
     return wrap_nki(unpermute_a2av)[grid](
         output=output_CH,
+        packed_source_indices=packed_source_indices_N,
         send_counts=send_counts_1E,
         recv_counts=recv_counts_1E,
         replica_group=ReplicaGroup(ep_ranks),
-        packed_source_indices=packed_source_indices_N,
+        regroup_indices=regroup_indices_C,
+        num_local_experts=num_local_experts,
+        graph_owned_buffers=torch.compiler.is_compiling(),
     )
 
 
+def _rank_counts_from_expert_counts(send_counts_Ee):
+    """Collapse ``[EP, NLE]`` counts for the rank-level inverse kernel."""
+    return send_counts_Ee.sum(dim=1).to(torch.int32).view(1, -1)
+
+
 class _PackedPermuteA2AV(torch.autograd.Function):
-    """Capacity-bounded packed dispatch with packed combine as its adjoint."""
+    """Expert-major packed dispatch with rank-level combine as its adjoint."""
 
     @staticmethod
     def forward(
         ctx,
         hidden_states_NH,
         packed_source_indices_N,
-        send_counts_1E,
+        send_counts_Ee,
         recv_capacity,
         ep_ranks,
+        zero_tail,
     ):
-        recv_data_CH, metadata_4E = _packed_permute_a2av_kernel(
+        (
+            recv_data_CH,
+            metadata_4E,
+            _recv_expert_counts_Ee,
+            regroup_indices_C,
+            padded_counts_e,
+        ) = _packed_permute_a2av_kernel(
             hidden_states_NH,
             packed_source_indices_N,
-            send_counts_1E,
+            send_counts_Ee,
             recv_capacity,
             ep_ranks,
+            **_zero_tail_kwargs(zero_tail),
         )
         h = hidden_states_NH.shape[1]
         # Metadata is uint32 elements. PyTorch does not implement floor division
         # for uint32, and narrowing first can wrap above INT32_MAX.
         recv_counts_1E = (metadata_4E[2:3, :].to(torch.int64) // h).to(torch.int32)
-        ctx.save_for_backward(packed_source_indices_N, send_counts_1E, recv_counts_1E)
+        send_counts_1E = _rank_counts_from_expert_counts(send_counts_Ee)
+        ctx.save_for_backward(
+            packed_source_indices_N,
+            send_counts_1E,
+            recv_counts_1E,
+            regroup_indices_C,
+        )
         ctx.ep_ranks = ep_ranks
-        return recv_data_CH, recv_counts_1E
+        ctx.num_local_experts = send_counts_Ee.shape[1]
+        return (
+            recv_data_CH,
+            recv_counts_1E,
+            padded_counts_e,
+            regroup_indices_C,
+        )
 
     @staticmethod
-    def backward(ctx, grad_recv_data_CH, _grad_recv_counts):
-        packed_source_indices_N, send_counts_1E, recv_counts_1E = ctx.saved_tensors
+    def backward(
+        ctx,
+        grad_recv_data_CH,
+        _grad_recv_counts,
+        _grad_padded_counts,
+        _grad_regroup_indices,
+    ):
+        (
+            packed_source_indices_N,
+            send_counts_1E,
+            recv_counts_1E,
+            regroup_indices_C,
+        ) = ctx.saved_tensors
         grad_hidden_NH = _packed_unpermute_a2av_kernel(
             grad_recv_data_CH.contiguous(),
             packed_source_indices_N,
             send_counts_1E,
             recv_counts_1E,
             ctx.ep_ranks,
+            regroup_indices_C if ctx.num_local_experts > 1 else None,
+            ctx.num_local_experts,
         )
-        return grad_hidden_NH, None, None, None, None
+        return grad_hidden_NH, None, None, None, None, None
 
 
 class _PackedUnpermuteA2AV(torch.autograd.Function):
-    """Packed combine with capacity-bounded packed dispatch as its adjoint."""
+    """Combine expert-major output with packed dispatch as its adjoint."""
 
     @staticmethod
     def forward(
         ctx,
         output_CH,
         packed_source_indices_N,
-        send_counts_1E,
+        send_counts_Ee,
         recv_counts_1E,
         ep_ranks,
+        regroup_indices_C,
+        zero_tail,
     ):
-        ctx.save_for_backward(packed_source_indices_N, send_counts_1E)
+        send_counts_1E = _rank_counts_from_expert_counts(send_counts_Ee)
+        # The backward dispatch has the forward's send counts, so with several
+        # local experts it reuses the forward dispatch's regroup permutation.
+        ctx.save_for_backward(
+            packed_source_indices_N,
+            send_counts_Ee,
+            regroup_indices_C if send_counts_Ee.shape[1] > 1 else None,
+        )
         ctx.recv_capacity = output_CH.shape[0]
         ctx.ep_ranks = ep_ranks
+        ctx.zero_tail = zero_tail
         return _packed_unpermute_a2av_kernel(
             output_CH,
             packed_source_indices_N,
             send_counts_1E,
             recv_counts_1E,
             ep_ranks,
+            regroup_indices_C,
+            send_counts_Ee.shape[1],
         )
 
     @staticmethod
     def backward(ctx, grad_combined_NH):
-        packed_source_indices_N, send_counts_1E = ctx.saved_tensors
-        grad_output_CH, _metadata = _packed_permute_a2av_kernel(
+        packed_source_indices_N, send_counts_Ee, regroup_indices_C = ctx.saved_tensors
+        (
+            grad_output_CH,
+            _metadata,
+            _recv_expert_counts,
+            _regroup_indices,
+            _padded_counts,
+        ) = _packed_permute_a2av_kernel(
             grad_combined_NH.contiguous(),
             packed_source_indices_N,
-            send_counts_1E,
+            send_counts_Ee,
             ctx.recv_capacity,
             ctx.ep_ranks,
+            **_zero_tail_kwargs(ctx.zero_tail),
+            **({} if regroup_indices_C is None else {"regroup_indices_C": regroup_indices_C}),
         )
-        return grad_output_CH, None, None, None, None
+        return grad_output_CH, None, None, None, None, None, None
 
 
 def permute_a2av_dispatch_compact(
     hidden_states_NH,
     packed_source_indices_N,
-    send_counts_1E,
+    send_counts_Ee,
     recv_capacity,
     ep_ranks,
+    zero_tail=True,
 ):
-    """Packed dispatch: ``[N,H]`` -> ``[C,H]`` plus source receive counts."""
-    return _PackedPermuteA2AV.apply(
+    """Dispatch directly to local-expert-major order.
+
+    Returns expert-major data, rank receive counts, padded grouped-mm counts,
+    and the inverse-layout permutation needed by combine. The final value is
+    ``None`` when ``NLE == 1`` because source-major and expert-major coincide.
+    Without ``zero_tail`` the rows past the receive count are undefined, for
+    experts that never read them.
+    """
+    (
+        recv_data_CH,
+        recv_counts_1E,
+        padded_counts_e,
+        regroup_indices_C,
+    ) = _PackedPermuteA2AV.apply(
         hidden_states_NH,
         packed_source_indices_N,
-        send_counts_1E,
+        send_counts_Ee,
         recv_capacity,
         ep_ranks,
+        zero_tail,
+    )
+    if send_counts_Ee.shape[1] == 1:
+        regroup_indices_C = None
+    return (
+        recv_data_CH,
+        recv_counts_1E,
+        padded_counts_e,
+        regroup_indices_C,
     )
 
 
 def unpermute_a2av_combine_packed(
     output_CH,
     packed_source_indices_N,
-    send_counts_1E,
+    send_counts_Ee,
     recv_counts_1E,
     ep_ranks,
+    regroup_indices_C=None,
+    zero_tail=True,
 ):
-    """Packed combine: capacity buffer ``[C,H]`` -> original rows ``[N,H]``."""
+    """Combine expert-major capacity data back to original routed rows.
+
+    ``zero_tail`` applies to the gradient of ``output_CH``, as in
+    ``permute_a2av_dispatch_compact``.
+    """
+    if send_counts_Ee.shape[1] > 1 and regroup_indices_C is None:
+        raise ValueError("regroup_indices_C is required for multiple local experts")
     return _PackedUnpermuteA2AV.apply(
         output_CH,
         packed_source_indices_N,
-        send_counts_1E,
+        send_counts_Ee,
         recv_counts_1E,
         ep_ranks,
+        regroup_indices_C,
+        zero_tail,
     )

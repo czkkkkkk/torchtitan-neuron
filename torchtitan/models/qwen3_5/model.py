@@ -11,8 +11,11 @@ from typing import Literal
 import torch
 import torch.nn.functional as F
 
+from fla.ops.gated_delta_rule import (
+    chunk_gated_delta_rule as _fla_chunk_gated_delta_rule,
+    fused_recurrent_gated_delta_rule as _fla_fused_recurrent_gated_delta_rule,
+)
 from torch import nn
-from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor.experimental import local_map
 
@@ -171,9 +174,6 @@ class GatedDeltaKernel(Module):
             "fla_chunked", "fla_fused_recurrent", "torch_native"
         ] = "fla_chunked"
 
-    supports_state_cp = False
-    cp_mesh: DeviceMesh | None = None
-
     def __init__(self, config: Config):
         super().__init__()
         self.backend = config.backend
@@ -197,9 +197,7 @@ class GatedDeltaKernel(Module):
             return _torch_native_gated_delta(q, k, v, g, beta)
 
         if self.backend == "fla_chunked":
-            from fla.ops.gated_delta_rule import chunk_gated_delta_rule
-
-            result = chunk_gated_delta_rule(
+            result = _fla_chunk_gated_delta_rule(
                 q,
                 k,
                 v,
@@ -208,9 +206,7 @@ class GatedDeltaKernel(Module):
                 use_qk_l2norm_in_kernel=True,
             )
         elif self.backend == "fla_fused_recurrent":
-            from fla.ops.gated_delta_rule import fused_recurrent_gated_delta_rule
-
-            result = fused_recurrent_gated_delta_rule(
+            result = _fla_fused_recurrent_gated_delta_rule(
                 q,
                 k,
                 v,
@@ -284,18 +280,7 @@ class GatedDeltaNet(Module):
         self.out_proj = config.out_proj.build()
 
     def _causal_conv(self, x: torch.Tensor, conv: nn.Module) -> torch.Tensor:
-        x = x.transpose(1, 2)
-
-        def pad(x_BCL):
-            width = self.conv_kernel_size - 1
-            if self.kernel.cp_mesh is None:
-                return F.pad(x_BCL, [width, 0])
-            from torchtitan.distributed.context_parallel import causal_conv_halo
-
-            return causal_conv_halo(
-                x_BCL, width, self.kernel.cp_mesh, self.kernel.local_cp_rank()
-            )
-
+        x = F.pad(x.transpose(1, 2), [self.conv_kernel_size - 1, 0])
         if isinstance(x, DTensor):
             # TODO: Remove once the DTensor Conv1d dispatch fix for sharded
             # groups lands in a released torch. local_map runs the conv on
@@ -309,7 +294,7 @@ class GatedDeltaNet(Module):
                 # groups == local out-channels (depthwise, channel-sharded)
                 # pyrefly: ignore [no-matching-overload]
                 return F.conv1d(
-                    pad(x_local),
+                    x_local,
                     w_local,
                     None,
                     conv.stride,
@@ -327,7 +312,7 @@ class GatedDeltaNet(Module):
             )
             x = conv_dt(x, w)  # pyrefly: ignore
         else:
-            x = conv(pad(x))
+            x = conv(x)
         return F.silu(x).transpose(1, 2)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -556,7 +541,7 @@ class Qwen35Model(Decoder):
 
     @dataclass(kw_only=True, slots=True)
     class Config(Decoder.Config):
-        vision_encoder: Qwen35VisionEncoder.Config | None
+        vision_encoder: Qwen35VisionEncoder.Config
 
         def update_from_config(
             self,
@@ -609,14 +594,8 @@ class Qwen35Model(Decoder):
     def __init__(self, config: Config):
         super().__init__(config)
 
-        self.vision_encoder = (
-            config.vision_encoder.build() if config.vision_encoder is not None else None
-        )
-        self.spatial_merge_size = (
-            config.vision_encoder.spatial_merge_size
-            if config.vision_encoder is not None
-            else None
-        )
+        self.vision_encoder = config.vision_encoder.build()
+        self.spatial_merge_size = config.vision_encoder.spatial_merge_size
 
     def _get_vision_positions(
         self,
@@ -668,8 +647,6 @@ class Qwen35Model(Decoder):
             merged_embeds: (num_items, max_tokens, dim) padded vision embeddings
             num_tokens_per_item: (num_items,) actual token count per item
         """
-        if self.vision_encoder is None:
-            raise ValueError("Visual inputs require a vision encoder")
         pixel_values = pixel_values.to(self.vision_encoder.patch_embed.weight.dtype)
         merged_embeds = self.vision_encoder(pixel_values, grid_thw=grid_thw)
 
@@ -777,23 +754,17 @@ class Qwen35Model(Decoder):
         mrope_positions: torch.Tensor | None = None,
         special_tokens: dict[str, int] | None = None,
     ):
-        if self.tok_embeddings is None:
-            x = tokens  # Hidden states from the preceding pipeline stage.
-        elif pixel_values is None and pixel_values_videos is None:
-            x = self.tok_embeddings(tokens)
-        else:
-            if self.vision_encoder is None:
-                raise ValueError("Visual inputs require a vision encoder")
-            if special_tokens is None:
-                raise ValueError("Visual inputs require image and video token IDs")
+        if self.tok_embeddings is not None:
             x = self._prepare_multimodal_embeds(
                 tokens,
                 pixel_values=pixel_values,
                 pixel_values_videos=pixel_values_videos,
                 grid_thw=grid_thw,
                 grid_thw_videos=grid_thw_videos,
-                special_tokens=special_tokens,
+                special_tokens=special_tokens,  # pyrefly: ignore [bad-argument-type]
             )
+        else:
+            x = tokens
 
         # 3D MRoPE positions for multimodal batches, else 2D text positions.
         rope_positions = mrope_positions if mrope_positions is not None else positions

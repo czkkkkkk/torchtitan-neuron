@@ -247,6 +247,7 @@ class FlexAttention(Module):
     _compiled_flex_attn: ClassVar[Callable] = torch.compile(
         flex_attention,
         options=inductor_configs,
+        dynamic=False,
     )
 
     def __init__(self, config: Config) -> None:
@@ -581,7 +582,7 @@ def get_sliding_window_mask_mod(window_size: int) -> _mask_mod_signature:
     return sliding_window_mod
 
 
-_compiled_create_block_mask = torch.compile(create_block_mask)
+_compiled_create_block_mask = torch.compile(create_block_mask, dynamic=False)
 
 
 def create_attention_mask(*args, **kwargs):

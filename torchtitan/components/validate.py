@@ -252,8 +252,9 @@ class Validator(BaseValidator):
 
             # All-reduce token count across DP ranks to get global token count
             if parallel_dims.dp_enabled:
-                global_valid_tokens = dist_utils.dist_sum_batch_tokens(
-                    local_valid_tokens, parallel_dims
+                batch_mesh = parallel_dims.get_mesh("batch")
+                global_valid_tokens = dist_utils.dist_sum(
+                    local_valid_tokens, batch_mesh, None
                 )
             else:
                 global_valid_tokens = float(local_valid_tokens.item())

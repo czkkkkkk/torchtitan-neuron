@@ -7,8 +7,11 @@
 
 Holds the MXFP8 pre-quantized SimpleFSDP weight path (``mx_prequant``), which
 depends on torchao's ``neuron::`` custom ops. Opt in per recipe with
-``NeuronMXFP8LinearConverter(prequantize_weights=True)``; the trainer refreshes
-the encodings via the generic ``refresh_weight_derived_state`` hook.
+``NeuronMXFP8LinearConverter(prequantize_weights=...)``, which both enables the path
+and picks when the encodings are produced: ``"after_optimizer"`` quantizes once per
+step through the generic ``refresh_weight_derived_state`` hook and keeps the encodings
+resident, while ``"before_gather"`` derives each one immediately before its own
+all-gather instead.
 """
 
 import importlib.util
@@ -17,17 +20,26 @@ import importlib.util
 def torchao_supports_neuron() -> bool:
     """True iff torchao is installed and exposes Neuron MXFP8 support.
 
-    The Neuron MXFP8 path needs the torchao build that adds
-    ``KernelPreference.NEURON`` and the ``neuron::`` custom ops. Public torchao (a
-    plain ``pip install torchao``) lacks it; callers skip or raise rather than
-    crash. The fork is not vended publicly yet.
+    The Neuron MXFP8 path needs the torchao build that adds the ``neuron::``
+    custom ops and the ``torchao.prototype.mx_formats.neuron_mxfp8`` module. Public torchao (a plain
+    ``pip install torchao``) and older fork builds lack them; callers skip or raise
+    rather than crash. The fork is not vended publicly yet.
     """
     if importlib.util.find_spec("torchao") is None:
         return False
     try:
-        from torchao.quantization.quantize_.common.kernel_preference import (
-            KernelPreference,
+        return (
+            importlib.util.find_spec("torchao.prototype.mx_formats.neuron_mxfp8")
+            is not None
         )
-    except Exception:
+    except ModuleNotFoundError:
         return False
-    return hasattr(KernelPreference, "NEURON")
+
+
+# Re-exported after torchao_supports_neuron is defined (these modules import it from here).
+from .mx_fused import NeuronMXFP8FusedLinear  # noqa: E402,F401
+
+__all__ = [
+    "torchao_supports_neuron",
+    "NeuronMXFP8FusedLinear",
+]

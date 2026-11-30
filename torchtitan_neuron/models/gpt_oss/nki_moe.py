@@ -23,7 +23,6 @@ import nki.language as nl
 
 import spmd_types as spmd
 import torch
-import torch.distributed._functional_collectives
 import torch.nn.functional as F
 from nkilib.core.moe.moe_cte.moe_cte import (
     moe_cte,
@@ -116,39 +115,18 @@ def _local(t):
     return t.to_local() if isinstance(t, DTensor) else t
 
 
-class _SumGradOverGroup(torch.autograd.Function):
-    """Identity forward; backward all-reduces (sum) the gradient over ``group``."""
-
-    @staticmethod
-    def forward(ctx, x, group):
-        ctx.group = group
-        return x.view_as(x)
-
-    @staticmethod
-    def backward(ctx, grad):
-        if ctx.group is not None:
-            grad = torch.distributed._functional_collectives.all_reduce(
-                grad, "sum", ctx.group
-            )
-        return grad, None
-
-
-def _local_gate(gate: nn.Module, x: torch.Tensor, tp_group) -> torch.Tensor:
+def _local_gate(gate: nn.Module, x: torch.Tensor) -> torch.Tensor:
     """Router gate on local tensors (weight/bias are Replicate on TP).
 
-    Runs outside DTensor so the weight gradient and the input gradient see one
-    explicit TP reduction of the incoming scores gradient (each TP rank's experts
-    shard returns a per-rank partial). ``tp_group=None`` skips the reduction.
+    The scores gradient arriving here is already summed over TP by the experts'
+    input wrap, so the gate's weight, bias and input gradients are complete on
+    every rank and need no further reduction.
     """
     w = gate.weight.to_local() if isinstance(gate.weight, DTensor) else gate.weight
     b = gate.bias
     if b is not None and isinstance(b, DTensor):
         b = b.to_local()
-    # Reduce on the INPUT edge only (what mainline's NoParallel(Partial) on a
-    # DTensor plan effectively does): the router-path gradient into x is summed
-    # over TP, while the gate weight/bias gradient is taken from the local
-    # scores gradient.
-    return F.linear(_SumGradOverGroup.apply(x, tp_group), w, b)
+    return F.linear(x, w, b)
 
 
 class MaskedScoresTopKRouter(Module):
@@ -177,10 +155,9 @@ class MaskedScoresTopKRouter(Module):
         self,
         x: torch.Tensor,
         expert_bias: torch.Tensor | None = None,
-        tp_group=None,
     ) -> torch.Tensor:
         with torch.autocast(device_type=x.device.type, dtype=torch.float32):
-            scores = _local_gate(self.gate, x, tp_group)
+            scores = _local_gate(self.gate, x)
         if self.score_func == "softmax":
             scores = F.softmax(scores, dim=-1)
         elif self.score_func == "sigmoid":
@@ -658,25 +635,21 @@ class NKIMoE(Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # Run router + experts on plain local tensors. Each sub-module's
-        # ShardingConfig re-wraps its plain input (DTensor.from_local on in_src)
-        # and that wrap's backward all-reduces its Partial input gradient, so the
-        # gradient arriving here is already fully reduced: localize with a plain
+        # Run router + experts on plain local tensors. The experts' ShardingConfig
+        # re-wraps their plain inputs (DTensor.from_local on in_src) and that wrap's
+        # backward all-reduces their Partial input gradients, so the gradient
+        # arriving here is already fully reduced: localize with a plain
         # to_local(). Declaring it Partial sums it a second time (4x ffn_norm grad).
         spec = None
-        tp_group = None
         if isinstance(x, DTensor):
             assert x.device_mesh.ndim == 1
             assert x.device_mesh.mesh_dim_names == ("tp",)
             spec = (x.device_mesh, x.placements)
-            tp_group = x.device_mesh.get_group("tp")
             x = x.to_local()
 
         batch, sequence, dim = x.shape
         flat = x.reshape(-1, dim)
-        # router.forward already localizes the gate output (Partial grad label);
-        # its return value is a plain local tensor here.
-        masked_scores = self.router(flat, _local(self.expert_bias_E), tp_group)
+        masked_scores = self.router(flat, _local(self.expert_bias_E))
 
         with torch.no_grad():
             _local(self.tokens_per_expert_E).add_(

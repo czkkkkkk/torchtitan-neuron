@@ -6,10 +6,11 @@ TorchTitan Neuron is the AWS Neuron's extension of [pytorch/torchtitan](https://
 
 | Component | Supported version |
 |---|---|
-| Neuron SDK | 2.33.0 (TorchNeuron public beta) |
-| PyTorch / `torch-neuronx` | 2.14.0 / 2.14.3.0.* |
+| Neuron SDK | 2.34.0 (TorchNeuron public beta) |
+| PyTorch / `torch-neuronx` | 2.14.0 / 2.14.3.1.* |
 | Python | 3.12, 3.13, 3.14 (Linux x86_64) |
 | Instances | Trn2, Trn3 |
+| Precision | BF16; MXFP8 on Trn3 |
 | Execution | Eager, and `torch.compile` with `--compile.backend neuron` (static shapes only) |
 | Models | Llama3, Qwen3, DeepSeek-V3, GPT-OSS |
 | Parallelism | FSDP2, SimpleFSDP, TP, CP, EP, PP, DDP, activation checkpointing |
@@ -21,7 +22,7 @@ Before you start, install and verify `torch-neuronx` on a Trn2 or Trn3 instance 
 ```bash
 git clone https://github.com/aws-neuron/torchtitan-neuron.git
 cd torchtitan-neuron
-git checkout release_2.33.0
+git checkout release_2.34.0
 pip install -r requirements.txt
 pip install -e .
 ```
@@ -51,6 +52,7 @@ package boundary, layout, included components, and recipe selection.
 | Dense Qwen3 and Llama3 training | [Dense model tutorials](torchtitan_neuron/docs/dense-tutorials.md) |
 | Qwen3, DeepSeek-V3, and GPT-OSS MoE training | [MoE model tutorials](torchtitan_neuron/docs/moe-tutorials.md) |
 | Qwen3 NKI mixture-of-experts recipes | [Qwen3 NKI MoE](torchtitan_neuron/docs/qwen3_nki_moe.md) |
+| MXFP8 training on Trn3 | [Neuron MXFP8](torchtitan_neuron/docs/neuron_mxfp8.md) |
 | Full Qwen3-235B-A22B training | [Four-node Trainium3 UltraServer guide](torchtitan_neuron/docs/qwen3_235b_full_ep128.md) |
 | Qwen3 inference with `torch.compile` | [Qwen3 inference](torchtitan_neuron/docs/qwen3_inference.md) |
 | Neuron extension test suite | [Testing `torchtitan_neuron`](torchtitan_neuron/tests/README.md) |
