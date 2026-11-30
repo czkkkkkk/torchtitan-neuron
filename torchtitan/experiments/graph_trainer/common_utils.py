@@ -461,6 +461,17 @@ def apply_simple_fsdp(
             if edp_mesh["efsdp"].size() * parallel_dims.ep > moe.experts.num_experts:
                 experts_shard_dim = 1
 
+            # experts_shard_dim is picked from the expert count, which dynamic
+            # shard-dim selection cannot see; the two rules would disagree.
+            for name, submod in moe.experts.named_modules():
+                if getattr(submod, "dp_shard_dim_multiple_of", 0):
+                    raise ValueError(
+                        f"moe.experts.{name} ({type(submod).__name__}) requests "
+                        "dynamic data-parallel shard-dim selection, which is not "
+                        "supported for MoE experts: their shard dim is chosen from "
+                        "the expert count, not from parameter alignment."
+                    )
+
             moe.experts = data_parallel(
                 moe.experts,
                 edp_mesh,

@@ -6,12 +6,12 @@
 """MXFP8-vs-bf16 accuracy tests for the titan MXFP8 linear on Neuron trn3.
 
 Builds the torchtitan ``MXFP8Linear`` (which wraps torchao's ``MXFP8Linear``
-and, on trn3, selects the ``neuron`` GEMM kernel), runs a forward
+with ``KernelPreference.AUTO``), runs a forward
 + backward on device, and checks the output and both gradients track a bf16 stock
 reference within an MXFP8 quantization-error bar (eager: the bare linear vs
 ``F.linear``).
 
-Gated on a real trn3 device: the ``neuron`` kernel + backend only dispatch there.
+Gated on a real trn3 device: the Neuron MXFP8 ops only dispatch there.
 Shapes are kernel-valid (features multiples of 128; tokens multiple of 128).
 """
 
@@ -56,15 +56,14 @@ def _rel_error(actual: torch.Tensor, ref: torch.Tensor) -> float:
 
 def _build_mxfp8_linear() -> tuple["nn.Module", torch.Tensor]:
     """Build a Neuron MXFP8 linear with a known bf16 weight (the reference ground
-    truth). Cast to bf16 up front: the Neuron MXFP8 GEMM takes bf16 operands (an
-    fp32 module, the build default, is rejected by the fused op)."""
+    truth). Cast to bf16 up front: the Neuron MXFP8 GEMM takes bf16 operands, not
+    the fp32 build default."""
     from torchtitan.components.quantization.mx import MXFP8Linear
 
     lin = MXFP8Linear.Config(
         in_features=_IN,
         out_features=_OUT,
         bias=False,
-        kernel_preference="neuron",
     ).build()
     weight = torch.randn(_OUT, _IN, dtype=torch.bfloat16)
     with torch.no_grad():
@@ -72,6 +71,7 @@ def _build_mxfp8_linear() -> tuple["nn.Module", torch.Tensor]:
     return lin, weight
 
 
+@pytest.mark.xfail(reason="pending aten::_scaled_mm support")
 @unittest.skipUnless(
     has_neuron_capability("mxfp8"), "requires a real Neuron trn3 device"
 )
@@ -123,6 +123,44 @@ class TestMXFP8LinearNumerics(unittest.TestCase):
             grad_bar=_EAGER_GRAD_BAR,
         )
 
+    def test_scaled_bias_rowwise_linear_matches_mxfp8_linear(self):
+        """MXFP8 gpt-oss wo with tp_degree=2 set by hand (TP simulated on one
+        device) == MXFP8Linear with bias/2; the bias grad stays unscaled."""
+        from torchtitan.components.quantization import mx
+        from torchtitan.models.gpt_oss.model import ScaledBiasRowwiseLinear
+
+        torch.manual_seed(0)
+        wo = (
+            mx._get_mxfp8_linear_cls(ScaledBiasRowwiseLinear)
+            .Config(
+                in_features=_IN,
+                out_features=_OUT,
+                bias=True,
+            )
+            .build()
+        )
+        wo.tp_degree = 2
+        ref = mx.MXFP8Linear.Config(
+            in_features=_IN, out_features=_OUT, bias=True
+        ).build()
+        with torch.no_grad():
+            ref.weight.copy_(wo.weight)
+            ref.bias.copy_(wo.bias / 2)
+        wo, ref = (m.to(device="neuron", dtype=torch.bfloat16) for m in (wo, ref))
+
+        x = torch.randn(_TOKENS, _IN, device="neuron", dtype=torch.bfloat16)
+        x_wo = x.clone().requires_grad_()
+        x_ref = x.clone().requires_grad_()
+        out_wo, out_ref = wo(x_wo), ref(x_ref)
+        grad_out = torch.randn_like(out_wo)
+        out_wo.backward(grad_out)
+        out_ref.backward(grad_out)
+
+        self.assertTrue(torch.equal(out_wo.cpu(), out_ref.cpu()))
+        self.assertTrue(torch.equal(x_wo.grad.cpu(), x_ref.grad.cpu()))
+        self.assertTrue(torch.equal(wo.weight.grad.cpu(), ref.weight.grad.cpu()))
+        self.assertTrue(torch.equal(wo.bias.grad.cpu(), ref.bias.grad.cpu()))
+
 
 @unittest.skip(
     "DTensor + compile spawns worker processes (MultiProcessTestCase); the Neuron "
@@ -155,7 +193,6 @@ class TestMXFP8LinearCompileDTensor(DTensorTestBase):
                 in_features=_IN,
                 out_features=_OUT,
                 bias=False,
-                kernel_preference="neuron",
             )
             .build()
             .to(torch.bfloat16)
@@ -188,18 +225,21 @@ class TestMXFP8LinearCompileDTensor(DTensorTestBase):
         self.assertTrue(torch.isfinite(wgrad_full.to("cpu")).all())
 
 
-# --- Neuron trn3 MXFP8 capability gating + kernel_preference flow ---
+# --- Neuron trn3 MXFP8 capability gating ---
 
 
-def test_mxfp8_linear_converter_accepts_neuron_trn3(monkeypatch):
-    """MXFP8LinearConverter constructs on Neuron trn3 (no CUDA SM100)."""
+def test_mxfp8_linear_converter_rejects_neuron_without_impl(monkeypatch):
+    """On Neuron trn3 with no registered device impl, the stock path raises."""
     pytest.importorskip("torchao")
     from torchtitan.components.quantization import mx
 
     monkeypatch.setattr(mx, "has_cuda_capability", lambda *a: False)
     monkeypatch.setattr(mx, "has_neuron_capability", lambda feature: True)
-    # Should not raise: Neuron trn3 satisfies the capability gate.
-    mx.MXFP8LinearConverter(mx.MXFP8LinearConverter.Config(model_compile_enabled=False))
+    monkeypatch.setattr(mx, "_device_converter", lambda _device: None)
+    with pytest.raises(ValueError, match="registered Neuron MXFP8LinearConverter"):
+        mx.MXFP8LinearConverter(
+            mx.MXFP8LinearConverter.Config(model_compile_enabled=False)
+        )
 
 
 def test_mxfp8_linear_converter_rejects_unsupported_device(monkeypatch):
@@ -213,25 +253,6 @@ def test_mxfp8_linear_converter_rejects_unsupported_device(monkeypatch):
         mx.MXFP8LinearConverter(
             mx.MXFP8LinearConverter.Config(model_compile_enabled=False)
         )
-
-
-def test_kernel_preference_flows_to_torchao():
-    """An explicit kernel_preference="neuron" reaches the torchao MXFP8Linear.
-
-    Skips unless the installed torchao exposes KernelPreference.NEURON;
-    upstream torchao has no NEURON member.
-    """
-    pytest.importorskip("torchao")
-    kp = pytest.importorskip("torchao.quantization.quantize_.common.kernel_preference")
-    if not hasattr(kp.KernelPreference, "NEURON"):
-        pytest.skip("installed torchao has no KernelPreference.NEURON")
-
-    from torchtitan.components.quantization.mx import MXFP8Linear
-
-    module = MXFP8Linear.Config(
-        in_features=16, out_features=32, bias=False, kernel_preference="neuron"
-    ).build()
-    assert module.kernel_preference == kp.KernelPreference.NEURON
 
 
 if __name__ == "__main__":

@@ -13,8 +13,7 @@ from torch_neuronx.utils import get_logical_neuron_cores
 if not hasattr(gdn, "gdn_cte_bwd"):
     raise ImportError(
         "Qwen3.8-27B training requires nkilib.experimental.gdn.gdn_cte_bwd "
-        "from the NKI Library. Install the revision in the Qwen3.8 recipe README; "
-        "Neuron SDK 2.33.1 alone does not provide it."
+        "from Neuron SDK 2.34.0. Check the active SDK environment."
     )
 
 CHUNK = gdn.CHUNK

@@ -190,7 +190,9 @@ class TestRegisterParametrizationWrapperNames(unittest.TestCase):
     @staticmethod
     def _wrap(module):
         names = [n for n, p in module.named_parameters(recurse=False)]
-        simple_fsdp._register_parametrization(module, names, nn.Identity())
+        simple_fsdp._register_parametrization(
+            module, {name: nn.Identity() for name in names}
+        )
         return type(module)
 
     def test_wrappers_of_one_type_get_unique_picklable_names(self):
@@ -288,6 +290,131 @@ class TestApplySimpleFSDPSingleRank(unittest.TestCase):
         x = torch.randn(2, 8, dtype=torch.bfloat16)
         y = model(x)
         self.assertEqual(y.dtype, torch.bfloat16)
+
+
+class TestShardDimRequirementNeedsAShardAxis(unittest.TestCase):
+    """Dynamic shard-dim selection needs a DP axis that actually shards.
+
+    ``replicate`` shards nothing, so there is no dim to select. ``hybrid_shard`` shards
+    on its ``fsdp`` axis, and prequant reduces the weight gradient over ``dp_replicate``
+    on top of that, so it is allowed.
+    """
+
+    class AlignedLinear(nn.Linear):
+        dp_shard_dim_multiple_of = 32
+
+    def setUp(self):
+        if not dist.is_initialized():
+            dist.init_process_group(
+                backend="gloo",
+                init_method="tcp://localhost:12360",
+                world_size=1,
+                rank=0,
+            )
+
+    def tearDown(self):
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+    def _model(self):
+        model = nn.Module()
+        model.aligned = self.AlignedLinear(64, 64, bias=False)
+        return model
+
+    def test_replicate_is_rejected(self):
+        mesh = init_device_mesh("cpu", (1,), mesh_dim_names=("dp_replicate",))
+        with self.assertRaises(ValueError) as cm:
+            data_parallel(self._model(), mesh, mode="replicate")
+        self.assertIn("replicate", str(cm.exception))
+        self.assertIn("AlignedLinear", str(cm.exception))
+
+    def test_hybrid_shard_is_accepted(self):
+        mesh = init_device_mesh("cpu", (1, 1), mesh_dim_names=("dp_replicate", "fsdp"))
+        model = self._model()
+        data_parallel(model, mesh, mode="hybrid_shard")  # must not raise
+        # Replicated across replicas, sharded within one: what the gradient's
+        # all-reduce over dp_replicate assumes.
+        placements = model.aligned._parameters["weight"].placements
+        self.assertTrue(placements[0].is_replicate())
+        self.assertEqual(getattr(placements[1], "dim", None), 0)
+
+    def test_a_non_declaring_module_is_unaffected(self):
+        """The restriction must not touch models that never ask for alignment."""
+        mesh = init_device_mesh("cpu", (1,), mesh_dim_names=("dp_replicate",))
+        model = nn.Module()
+        model.plain = nn.Linear(64, 64, bias=False)
+        data_parallel(model, mesh, mode="replicate")  # must not raise
+
+
+class TestShardDimRequirementIsPerModule(unittest.TestCase):
+    """``dp_shard_dim_multiple_of`` must only move the declaring module's parameters.
+
+    The requirement comes from a kernel that constrains that module's local shard, so a
+    sibling weight with no such kernel -- an embedding or an LM head -- has to keep the
+    default dim. Testing this at degree 1 still exercises the choice, because the rule
+    runs per parameter before the degree is applied.
+    """
+
+    def setUp(self):
+        if not dist.is_initialized():
+            dist.init_process_group(
+                backend="gloo",
+                init_method="tcp://localhost:12359",
+                world_size=1,
+                rank=0,
+            )
+
+    def tearDown(self):
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+    @staticmethod
+    def _shard_dims(param):
+        return [getattr(p, "dim", None) for p in param.placements]
+
+    def test_only_the_declaring_module_is_realigned(self):
+        # Distinct classes: SimpleFSDP caches the generated wrapper per class.
+        class AlignedLinear(nn.Linear):
+            dp_shard_dim_multiple_of = 32
+
+        class PlainLinear(nn.Linear):
+            pass
+
+        mesh = init_device_mesh("cpu", (1,), mesh_dim_names=("fsdp",))
+        model = nn.Module()
+        # Both dims are multiples of 32, so the rule is free to choose; it takes the
+        # larger dim, which is 1. Dim 0 is what it would keep without the requirement.
+        model.aligned = AlignedLinear(96, 64, bias=False)
+        model.plain = PlainLinear(96, 64, bias=False)
+
+        data_parallel(model, mesh, "fully_shard")
+
+        self.assertEqual(
+            self._shard_dims(model.aligned._parameters["weight"]),
+            [1],
+            "the declaring module's weight should be placed by shard_aligned_dim",
+        )
+        self.assertEqual(
+            self._shard_dims(model.plain._parameters["weight"]),
+            [0],
+            "a sibling module must keep the default shard dim",
+        )
+
+    def test_a_1d_parameter_of_a_declaring_module_keeps_the_default(self):
+        class AlignedWithBias(nn.Linear):
+            dp_shard_dim_multiple_of = 32
+
+        mesh = init_device_mesh("cpu", (1,), mesh_dim_names=("fsdp",))
+        model = AlignedWithBias(96, 64, bias=True)
+
+        data_parallel(model, mesh, "fully_shard")
+
+        self.assertEqual(self._shard_dims(model._parameters["weight"]), [1])
+        self.assertEqual(
+            self._shard_dims(model._parameters["bias"]),
+            [0],
+            "only dim 0 exists on a 1D parameter",
+        )
 
 
 class TestApplySimpleFSDPExpertDiscovery(unittest.TestCase):

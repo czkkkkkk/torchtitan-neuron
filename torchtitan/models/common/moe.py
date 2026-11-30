@@ -22,7 +22,11 @@ from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.nn_modules import Linear
 from torchtitan.protocols.module import Module
 
-from .token_dispatcher import DeepEPTokenDispatcher, LocalTokenDispatcher
+from .token_dispatcher import (
+    DeepEPTokenDispatcher,
+    LocalTokenDispatcher,
+    NeuronEPTokenDispatcher,
+)
 
 
 # Shape suffix legend
@@ -56,6 +60,15 @@ class GroupedExperts(Module):
             torch.empty(config.num_experts, config.hidden_dim, config.dim)
         )
         self.token_dispatcher = config.token_dispatcher.build()
+
+    def _experts_forward_with_metadata(
+        self,
+        x_RD: torch.Tensor,
+        num_tokens_per_expert_E: torch.Tensor,
+        metadata: object,
+    ) -> torch.Tensor:
+        """Expert computation hook that may consult dispatch metadata (default: ignore it)."""
+        return self._experts_forward(x_RD, num_tokens_per_expert_E)
 
     def _experts_forward(
         self,
@@ -146,8 +159,8 @@ class GroupedExperts(Module):
             num_local_tokens_per_expert_E,
         )
         with maybe_set_sparse_mesh():
-            routed_output_RD = self._experts_forward(
-                routed_input_RD, num_global_tokens_per_local_expert_e
+            routed_output_RD = self._experts_forward_with_metadata(
+                routed_input_RD, num_global_tokens_per_local_expert_e, metadata
             )
         out_TD = self.token_dispatcher.combine(
             routed_output_RD,
@@ -163,6 +176,18 @@ class GroupedExperts(Module):
     def parallelize(self, parallel_dims) -> None:
         """Parallelize expert weights, then wire EP/TP meshes on the dispatcher
         so dispatch/combine see the right meshes at runtime."""
+        ep_mesh = parallel_dims.get_optional_mesh("ep")
+        if (
+            isinstance(self.token_dispatcher, NeuronEPTokenDispatcher)
+            and ep_mesh is not None
+            and self.num_experts // ep_mesh.size() > 1
+            and type(self)._experts_forward is GroupedExperts._experts_forward
+        ):
+            raise ValueError(
+                "neuron_ep with more than one local expert per rank returns "
+                "per-expert counts that are not grouped-mm aligned; "
+                "use BWMMGroupedExperts."
+            )
         super().parallelize(parallel_dims)
         # TODO(@pianpwk): With spmd_types and set_current_spmd_mesh, replace wire_meshes
         # with current_spmd_mesh calls inside AllToAllTokenDispatcher and
@@ -211,15 +236,38 @@ class TokenChoiceTopKRouter(Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Balanced round-robin expert assignment.
         Returns (topk_expert_ids_BLK ``(B, L, K)`` LongTensor, topk_scores_BLK ``(B, L, K)`` FloatTensor).
+
+        Under TP/SP the scores are a token-sharded DTensor. The round-robin then runs
+        over each rank's local tokens, so every rank sends the same balanced load.
         """
-        bs, slen, _ = scores_BLE.shape
+        is_dtensor = isinstance(scores_BLE, DTensor)
+        if is_dtensor:
+            assert all(
+                p.is_replicate() or (p.is_shard() and p.dim != scores_BLE.ndim - 1)
+                for p in scores_BLE.placements
+            ), f"expected replicated or token-sharded scores, got {scores_BLE.placements}"
+        # Only the local shape is read; no gradient flows through to_local here.
+        local_BLE = scores_BLE.to_local() if is_dtensor else scores_BLE
+        bs, slen, _ = local_BLE.shape
         # Round-robin indices with exact balance
         topk_expert_ids_BLK = (
             torch.arange(
-                bs * slen * self.top_k, device=scores_BLE.device, dtype=torch.int64
+                bs * slen * self.top_k, device=local_BLE.device, dtype=torch.int64
             ).reshape(bs, slen, self.top_k)
             % self.num_experts
         )
+        if is_dtensor:
+            # gather rejects a plain index on DTensor scores; shard the ids like the
+            # scores so each rank gathers its own tokens. The global shape is passed
+            # explicitly so uneven sequence shards keep matching the scores.
+            global_slen = scores_BLE.shape[1]
+            topk_expert_ids_BLK = DTensor.from_local(
+                topk_expert_ids_BLK,
+                scores_BLE.device_mesh,
+                scores_BLE.placements,
+                shape=torch.Size((scores_BLE.shape[0], global_slen, self.top_k)),
+                stride=(global_slen * self.top_k, self.top_k, 1),
+            )
         topk_scores_BLK = scores_BLE.gather(dim=-1, index=topk_expert_ids_BLK)
         return topk_expert_ids_BLK, topk_scores_BLK
 

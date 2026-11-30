@@ -24,23 +24,35 @@ from torchtitan.experiments.graph_trainer.qwen3.model import GraphTrainerQwen3Mo
 from torchtitan.experiments.graph_trainer.qwen3.parallelize import parallelize_qwen3
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
 from torchtitan.models.qwen3 import model_registry as dense_qwen3_model_registry
-from torchtitan.models.qwen3.config_registry import qwen3_32b, use_global_batch_lbl
+from torchtitan.models.qwen3.config_registry import qwen3_32b
 from torchtitan.protocols.model import ModelConfigConverter
 from torchtitan.protocols.model_spec import ModelSpec
 from torchtitan.trainer import Trainer
 
-from torchtitan_neuron.components.quantization.mx_prequant import (
-    NeuronMXFP8LinearConverter,
+# Import for its side effect: registers the Neuron MXFP8 converter so the core
+# MXFP8LinearConverter above delegates to the fused/prequant path on trn3.
+import torchtitan_neuron.components.quantization  # noqa: E402,F401
+
+from torchtitan_neuron.experiments.graph_trainer.configs import (
+    apply_moe_mxfp8,
+    neuron_simple_fsdp,
 )
-from torchtitan_neuron.experiments.graph_trainer.configs import neuron_simple_fsdp
-from torchtitan_neuron.models.qwen3._mxfp8_flavors import register_mxfp8_flavors
+from torchtitan_neuron.models.common.activation_checkpoint import GroupedMmSelectiveAC
+from torchtitan_neuron.models.common.recipes import (
+    MXFP8_ATTENTION_FQNS,
+    neuron_compile,
+    nki_wrapx_backend_options,
+)
 from torchtitan_neuron.models.qwen3.config_registry import (
-    qwen3_235b_4layers_ep64_nle1_tp4_neuron_ep,
+    _qwen3_30b_a3b_tp2_sac,
     qwen3_235b_6layers_ep128_nle1_tp4_neuron_ep_compile,
     qwen3_235b_6layers_ep128_nle1_tp4_neuron_ep_pp2_compile,
     qwen3_235b_6layers_ep64_nle1_tp4_neuron_ep_compile,
     qwen3_235b_6layers_ep64_nle1_tp4_neuron_ep_pp2_compile,
+    qwen3_235b_6layers_ep64_nle2_tp4_neuron_ep_compile,
+    qwen3_235b_94layers_ep128_tp4_fsdp64_pp1_4k_neuron_ep_compile,
     qwen3_235b_scaled_64rank_noep,
+    qwen3_30b_a3b_stock_gmm_tp4_fsdp16,
     qwen3_nki_moe_config,
 )
 
@@ -56,20 +68,12 @@ def graph_trainer_qwen3_235b_scaled() -> GraphTrainer.Config:
     return config
 
 
-def graph_trainer_qwen3_235b_4layers_ep64_nle1_tp4_neuron_ep() -> (GraphTrainer.Config):
-    config = to_graph_trainer_config(
-        qwen3_235b_4layers_ep64_nle1_tp4_neuron_ep(),
-        graph_model_registry,
-    )
-    config.compile = GraphTrainerCompileConfig(enable=True)
-    return config
-
-
 def _neuron_qwen3_simple_fsdp_config(
     flavor: str,
     *,
     tensor_parallel_degree: int,
     global_batch_size: int,
+    local_batch_size: int = 1,
     selective_ac: bool = False,
     lr: float | None = None,
     converters: list[ModelConfigConverter.Config] | None = None,
@@ -87,7 +91,7 @@ def _neuron_qwen3_simple_fsdp_config(
     base.hf_assets_path = f"./assets/hf/Qwen3-{flavor}"
     base.metrics = MetricsProcessor.Config(log_freq=1)
     base.dataloader.dataset = "c4_test"
-    base.training.local_batch_size = 1
+    base.training.local_batch_size = local_batch_size
     base.training.steps = 10
     base.training.global_batch_size = global_batch_size
     base.parallelism.tensor_parallel_degree = tensor_parallel_degree
@@ -220,14 +224,55 @@ def _qwen3_moe_simple_fsdp_neuron_compile(
 
 
 def qwen3_30b_a3b_nki_fullac_simplefsdp() -> GraphTrainer.Config:
-    return _qwen3_moe_simple_fsdp_neuron_compile("30B-A3B")
+    """The Qwen3-30B-A3B pipeline setup: async TP4 x FSDP16 on one trn3 node at local
+    batch 4 (global batch 64)."""
+    config = _qwen3_moe_simple_fsdp_neuron_compile("30B-A3B")
+    config.parallelism.tensor_parallel_degree = 4
+    config.parallelism.enable_async_tensor_parallel = True
+    config.training.local_batch_size = 4
+    return config
 
 
-def qwen3_30b_a3b_nki_global_lbl_fullac_simplefsdp() -> GraphTrainer.Config:
-    config = qwen3_nki_moe_config(
-        "30B-A3B", compile_config=CompileConfig(enable=True, backend="neuron")
+def qwen3_30b_a3b_nki_fullac_simplefsdp_mxfp8() -> GraphTrainer.Config:
+    return qwen3_30b_a3b_nki_fullac_simplefsdp_mxfp8_wprequant()
+
+
+def qwen3_30b_a3b_nki_fullac_simplefsdp_mxfp8_wprequant() -> GraphTrainer.Config:
+    """MXFP8 with every weight it converts pre-quantized, so each DP all-gather moves
+    FP8 plus E8M0 scales instead of bf16."""
+    return apply_moe_mxfp8(
+        qwen3_30b_a3b_nki_fullac_simplefsdp(),
+        MXFP8_ATTENTION_FQNS,
+        prequantize_weights=True,
+        moe_tuning="qwen3_30b_a3b_tp4_b512_1x32_prequant",
     )
-    return _to_qwen3_neuron_graph_trainer_config(use_global_batch_lbl(config))
+
+
+def qwen3_30b_a3b_nki_tp2_fsdp32_sac_simplefsdp_mxfp8() -> GraphTrainer.Config:
+    return qwen3_30b_a3b_nki_tp2_fsdp32_sac_simplefsdp_mxfp8_wprequant()
+
+
+def qwen3_30b_a3b_nki_tp2_fsdp32_sac_simplefsdp_mxfp8_wprequant() -> GraphTrainer.Config:
+    """MXFP8 at async TP2, SelectiveAC and local batch 2 with every weight it converts
+    pre-quantized."""
+    config = _qwen3_30b_a3b_tp2_sac(qwen3_30b_a3b_nki_fullac_simplefsdp())
+    return apply_moe_mxfp8(
+        config,
+        MXFP8_ATTENTION_FQNS,
+        prequantize_weights=True,
+        moe_tuning="qwen3_30b_a3b_tp2_b256_1x32_prequant",
+    )
+
+
+def qwen3_30b_a3b_stock_gmm_tp4_fsdp16_simplefsdp() -> GraphTrainer.Config:
+    """``qwen3_30b_a3b_stock_gmm_tp4_fsdp16`` compiled with SimpleFSDP (JIT)."""
+    base = qwen3_30b_a3b_stock_gmm_tp4_fsdp16()
+    base.compile = neuron_compile()
+    # Saving the gate and the up outputs of every layer runs out of HBM at LBS 4.
+    base.activation_checkpoint = GroupedMmSelectiveAC.Config(save_grouped_mm="up")
+    return neuron_simple_fsdp(
+        base, graph_model_registry, model_name="simple_fsdp/qwen3"
+    )
 
 
 def qwen3_235b_6layers_ep64_nle1_tp4_neuron_ep_compile_simplefsdp() -> (
@@ -244,6 +289,26 @@ def qwen3_235b_6layers_ep128_nle1_tp4_neuron_ep_compile_simplefsdp() -> (
     """EP128/4K SimpleFSDP counterpart of the FSDP2 configuration."""
     config = qwen3_235b_6layers_ep128_nle1_tp4_neuron_ep_compile()
     return _to_qwen3_neuron_graph_trainer_config(config)
+
+
+# The SimpleFSDP counterpart of the FSDP2 configuration, on one 4-node Trn3 UltraServer.
+def qwen3_235b_94layers_ep128_tp4_fsdp64_pp1_4k_neuron_ep_compile_simplefsdp_mxfp8() -> (
+    GraphTrainer.Config
+):
+    return (
+        qwen3_235b_94layers_ep128_tp4_fsdp64_pp1_4k_neuron_ep_compile_simplefsdp_mxfp8_wprequant()
+    )
+
+
+def qwen3_235b_94layers_ep128_tp4_fsdp64_pp1_4k_neuron_ep_compile_simplefsdp_mxfp8_wprequant() -> (
+    GraphTrainer.Config
+):
+    return _qwen3_235b_simplefsdp_mxfp8_wprequant(
+        _to_qwen3_neuron_graph_trainer_config(
+            qwen3_235b_94layers_ep128_tp4_fsdp64_pp1_4k_neuron_ep_compile()
+        ),
+        "qwen3_235b_a22b_tp4_b4096_1x32",
+    )
 
 
 def qwen3_235b_6layers_ep64_nle1_tp4_neuron_ep_pp2_compile_simplefsdp() -> (
@@ -276,9 +341,88 @@ def qwen3_235b_6layers_ep128_nle1_tp4_neuron_ep_pp2_compile_simplefsdp() -> (
     return config
 
 
-# --- Dense Qwen3 SimpleFSDP MXFP8 (reuses the Neuron SimpleFSDP helper;
-# dim6144/dim8192 flavors are registered by
-# torchtitan_neuron.models.qwen3._mxfp8_flavors) ---
+# The Qwen3-235B neuron_ep SimpleFSDP recipes' MXFP8 siblings: linears-only
+# pre-quantization (``_mxfp8`` is ``_mxfp8_wprequant``; the neuron_ep experts have no
+# pre-quantized path and keep bf16 weights), on the tuning of their balanced block size.
+def _qwen3_235b_simplefsdp_mxfp8_wprequant(config, moe_tuning):
+    return apply_moe_mxfp8(
+        config,
+        MXFP8_ATTENTION_FQNS,
+        prequantize_weights=True,
+        prequantize_experts=False,
+        moe_tuning=moe_tuning,
+    )
+
+
+def qwen3_235b_6layers_ep64_nle1_tp4_neuron_ep_compile_simplefsdp_mxfp8() -> GraphTrainer.Config:
+    return (
+        qwen3_235b_6layers_ep64_nle1_tp4_neuron_ep_compile_simplefsdp_mxfp8_wprequant()
+    )
+
+
+def qwen3_235b_6layers_ep64_nle1_tp4_neuron_ep_compile_simplefsdp_mxfp8_wprequant() -> GraphTrainer.Config:
+    return _qwen3_235b_simplefsdp_mxfp8_wprequant(
+        qwen3_235b_6layers_ep64_nle1_tp4_neuron_ep_compile_simplefsdp(),
+        "qwen3_235b_a22b_tp4_b4096_1x32",
+    )
+
+
+def qwen3_235b_6layers_ep128_nle1_tp4_neuron_ep_compile_simplefsdp_mxfp8() -> GraphTrainer.Config:
+    return (
+        qwen3_235b_6layers_ep128_nle1_tp4_neuron_ep_compile_simplefsdp_mxfp8_wprequant()
+    )
+
+
+def qwen3_235b_6layers_ep128_nle1_tp4_neuron_ep_compile_simplefsdp_mxfp8_wprequant() -> GraphTrainer.Config:
+    return _qwen3_235b_simplefsdp_mxfp8_wprequant(
+        qwen3_235b_6layers_ep128_nle1_tp4_neuron_ep_compile_simplefsdp(),
+        "qwen3_235b_a22b_tp4_b4096_1x32",
+    )
+
+
+# MXFP8 only, no bf16 SimpleFSDP twin: the SimpleFSDP form of the FSDP2 NLE2 recipe.
+def qwen3_235b_6layers_ep64_nle2_tp4_neuron_ep_compile_simplefsdp_mxfp8() -> GraphTrainer.Config:
+    return (
+        qwen3_235b_6layers_ep64_nle2_tp4_neuron_ep_compile_simplefsdp_mxfp8_wprequant()
+    )
+
+
+def qwen3_235b_6layers_ep64_nle2_tp4_neuron_ep_compile_simplefsdp_mxfp8_wprequant() -> GraphTrainer.Config:
+    return _qwen3_235b_simplefsdp_mxfp8_wprequant(
+        _to_qwen3_neuron_graph_trainer_config(
+            qwen3_235b_6layers_ep64_nle2_tp4_neuron_ep_compile()
+        ),
+        "qwen3_235b_a22b_tp4_b2048_1x32",
+    )
+
+
+def qwen3_235b_6layers_ep64_nle1_tp4_neuron_ep_pp2_compile_simplefsdp_mxfp8() -> GraphTrainer.Config:
+    return (
+        qwen3_235b_6layers_ep64_nle1_tp4_neuron_ep_pp2_compile_simplefsdp_mxfp8_wprequant()
+    )
+
+
+def qwen3_235b_6layers_ep64_nle1_tp4_neuron_ep_pp2_compile_simplefsdp_mxfp8_wprequant() -> GraphTrainer.Config:
+    return _qwen3_235b_simplefsdp_mxfp8_wprequant(
+        qwen3_235b_6layers_ep64_nle1_tp4_neuron_ep_pp2_compile_simplefsdp(),
+        "qwen3_235b_a22b_tp4_b4096_1x32",
+    )
+
+
+def qwen3_235b_6layers_ep128_nle1_tp4_neuron_ep_pp2_compile_simplefsdp_mxfp8() -> GraphTrainer.Config:
+    return (
+        qwen3_235b_6layers_ep128_nle1_tp4_neuron_ep_pp2_compile_simplefsdp_mxfp8_wprequant()
+    )
+
+
+def qwen3_235b_6layers_ep128_nle1_tp4_neuron_ep_pp2_compile_simplefsdp_mxfp8_wprequant() -> GraphTrainer.Config:
+    return _qwen3_235b_simplefsdp_mxfp8_wprequant(
+        qwen3_235b_6layers_ep128_nle1_tp4_neuron_ep_pp2_compile_simplefsdp(),
+        "qwen3_235b_a22b_tp4_b4096_1x32",
+    )
+
+
+# --- Dense Qwen3 SimpleFSDP MXFP8 (reuses the Neuron SimpleFSDP helper) ---
 
 
 def simple_fsdp_qwen3_32b_tp4_fsdp16_fullac_mxfp8() -> GraphTrainer.Config:
@@ -287,27 +431,17 @@ def simple_fsdp_qwen3_32b_tp4_fsdp16_fullac_mxfp8() -> GraphTrainer.Config:
     ``fqns=["layers"]`` converts per-layer wqkv/wo/w1/w2/w3; lm_head and embeddings
     stay bf16.
     """
-    return _neuron_qwen3_simple_fsdp_config(
-        "32B",
-        tensor_parallel_degree=4,
-        global_batch_size=16,
-        converters=[
-            MXFP8LinearConverter.Config(
-                fqns=["layers"],
-                kernel_preference="neuron",
-                model_compile_enabled=True,
-            )
-        ],
-    )
+    return simple_fsdp_qwen3_32b_tp4_fsdp16_fullac_mxfp8_wprequant()
 
 
 def simple_fsdp_qwen3_32b_tp4_fsdp16_sac_mxfp8() -> GraphTrainer.Config:
-    """Qwen3-32B SimpleFSDP TP4 x FSDP16 SAC, MXFP8 on all in-layer linears.
+    """Qwen3-32B SimpleFSDP TP4 x FSDP16 SAC, MXFP8 on all in-layer linears."""
+    return simple_fsdp_qwen3_32b_tp4_fsdp16_sac_mxfp8_wprequant()
 
-    Selective-AC variant of the FullAC MXFP8 config; same ``fqns=["layers"]``
-    conversion.
-    """
-    return _neuron_qwen3_simple_fsdp_config(
+
+def _simple_fsdp_qwen3_32b_mxfp8_fused(backend_options) -> GraphTrainer.Config:
+    """Qwen3-32B SimpleFSDP TP4 x FSDP16 SAC fused MXFP8 with the given backend options."""
+    config = _neuron_qwen3_simple_fsdp_config(
         "32B",
         tensor_parallel_degree=4,
         global_batch_size=16,
@@ -315,61 +449,207 @@ def simple_fsdp_qwen3_32b_tp4_fsdp16_sac_mxfp8() -> GraphTrainer.Config:
         converters=[
             MXFP8LinearConverter.Config(
                 fqns=["layers"],
-                kernel_preference="neuron",
                 model_compile_enabled=True,
+                backend_options=backend_options,
             )
         ],
     )
+    # Random init on c4_test, no HF weights -- only the tokenizer is needed, and the
+    # in-repo one suffices (the helper's default ./assets/hf/Qwen3-32B is not shipped).
+    config.hf_assets_path = "./tests/assets/tokenizer"
+    return config
 
 
-def simple_fsdp_qwen3_dim6144_6layers_tp4_fsdp16_fullac_mxfp8() -> GraphTrainer.Config:
-    """Qwen3 6-layer SimpleFSDP TP4 x FSDP16 FullAC MXFP8 on 128-aligned shapes.
+def simple_fsdp_qwen3_32b_tp4_fsdp16_sac_mxfp8_wrapx() -> GraphTrainer.Config:
+    """Fused MXFP8 with the wrapX layout (always fast-DMA transpose), vs the 1x32 default."""
+    from torchao.prototype.mx_formats.neuron_mxfp8 import (
+        NeuronMXFP8BackendOptions,
+        NkiKernelOptions,
+        QuantScheme,
+    )
 
-    Pre-quantizes the SimpleFSDP weights with the 1x32 scheme (128-aligned per-rank
-    shards). Requires SimpleFSDP dim-1 sharding support.
+    return _simple_fsdp_qwen3_32b_mxfp8_fused(
+        NeuronMXFP8BackendOptions(nki=NkiKernelOptions(quant_scheme=QuantScheme.WRAPX))
+    )
+
+
+def simple_fsdp_qwen3_32b_tp4_fsdp16_sac_mxfp8_mlir() -> GraphTrainer.Config:
+    """Fused MXFP8 with the MLIR (block_scaled_dot) lowering, vs the NKI default."""
+    from torchao.prototype.mx_formats.neuron_mxfp8 import (
+        NeuronLowering,
+        NeuronMXFP8BackendOptions,
+    )
+
+    return _simple_fsdp_qwen3_32b_mxfp8_fused(
+        NeuronMXFP8BackendOptions(lowering=NeuronLowering.MLIR)
+    )
+
+
+def simple_fsdp_qwen3_32b_tp4_fsdp16_sac_mxfp8_wprequant() -> GraphTrainer.Config:
+    """Stock Qwen3-32B SimpleFSDP TP4 x FSDP16 SAC, MXFP8 with pre-quantized weights.
+
+    The real 32B shape, no reshaped dev flavor. With the default dim-0 sharding
+    ``hidden_dim 25600`` gives w1/w3 a local shard of ``25600/(4*16) = 400``, which the
+    quantize kernel cannot take on the contraction dim. ``NeuronMXFP8Linear`` asks
+    SimpleFSDP for 32-aligned shards, which keeps the degree at 16 and here means taking
+    whichever dim TP did not:
+
+        wqkv col -> (2560,  320)    wo row -> ( 320, 2048)
+        w1/w3 col -> (6400, 320)    w2 row -> ( 320, 6400)
+
+    uBS=2 at FSDP16 is global 32, so gradient accumulation stays at 1. The activation-only
+    dW GEMM is pinned to 1x32 to match the 1x32 weight encodings.
     """
-    register_mxfp8_flavors()
     config = _neuron_qwen3_simple_fsdp_config(
-        "32B_dim6144_ffn24576_6layers",
+        "32B",
         tensor_parallel_degree=4,
-        global_batch_size=16,
+        global_batch_size=32,
+        # uBS=2 at FSDP16 is global 32, so gradient accumulation stays at 1.
+        local_batch_size=2,
+        selective_ac=True,
         converters=[
-            NeuronMXFP8LinearConverter.Config(
+            MXFP8LinearConverter.Config(
                 fqns=["layers"],
-                kernel_preference="neuron",
                 model_compile_enabled=True,
-                prequantize_weights=True,
-                prequant_scheme="1x32",
+                prequantize_weights="before_gather",
+                backend_options=_prequant_backend_options(),
             )
         ],
     )
     # Random init on c4_test, no HF weights loaded, so only the tokenizer is needed and
-    # the in-repo one suffices (its 2016 entries fit inside the model's vocab_size).
+    # the in-repo one suffices. The helper points hf_assets_path at ./assets/hf/Qwen3-32B,
+    # which this recipe does not need and does not ship.
     config.hf_assets_path = "./tests/assets/tokenizer"
     return config
 
 
-def simple_fsdp_qwen3_dim8192_6layers_tp4_fsdp16_fullac_mxfp8() -> GraphTrainer.Config:
-    """Qwen3 6-layer SimpleFSDP TP4 x FSDP16 FullAC MXFP8 on 512-aligned shapes.
+def _prequant_backend_options():
+    """Pre-quantized recipes opt in to the fused dual-GEMM backward."""
+    from torchao.prototype.mx_formats.neuron_mxfp8 import (
+        NeuronMXFP8BackendOptions,
+        NkiKernelOptions,
+    )
 
-    Pre-quantizes the SimpleFSDP weights with the wrapX scheme (512-aligned per-rank
-    K). Requires SimpleFSDP dim-1 sharding support.
-    """
-    register_mxfp8_flavors()
-    config = _neuron_qwen3_simple_fsdp_config(
-        "32B_dim8192_ffn32768_6layers",
-        tensor_parallel_degree=4,
-        global_batch_size=16,
-        converters=[
-            NeuronMXFP8LinearConverter.Config(
+    return NeuronMXFP8BackendOptions(nki=NkiKernelOptions(fused_backward=True))
+
+
+# --- Dense Qwen3 SimpleFSDP MXFP8 test-matrix recipes ---
+# One pair per bf16 SimpleFSDP recipe above, same flavor / TP / AC:
+#   ``_mxfp8_wprequant``  pre-quantized SimpleFSDP weight path, where the shapes allow.
+#   ``_mxfp8``            its ``_mxfp8_wprequant`` sibling where one exists, else
+#                         MXFP8LinearConverter with the quantize fused into the GEMM.
+# They keep their bf16 sibling's tokenizer, so precision is the only difference.
+
+
+def _mxfp8_converters(
+    *, prequantize_weights: bool = False
+) -> list[ModelConfigConverter.Config]:
+    if prequantize_weights:
+        return [
+            MXFP8LinearConverter.Config(
                 fqns=["layers"],
-                kernel_preference="neuron",
                 model_compile_enabled=True,
                 prequantize_weights=True,
-                prequant_scheme="wrapX",
+                backend_options=_prequant_backend_options(),
             )
-        ],
+        ]
+    return [
+        MXFP8LinearConverter.Config(
+            fqns=["layers"],
+            model_compile_enabled=True,
+            backend_options=nki_wrapx_backend_options(),
+        )
+    ]
+
+
+def _neuron_qwen3_simple_fsdp_mxfp8_config(
+    flavor: str,
+    *,
+    tensor_parallel_degree: int,
+    global_batch_size: int,
+    local_batch_size: int = 1,
+    selective_ac: bool = False,
+    lr: float | None = None,
+    prequantize_weights: bool = False,
+) -> GraphTrainer.Config:
+    return _neuron_qwen3_simple_fsdp_config(
+        flavor,
+        tensor_parallel_degree=tensor_parallel_degree,
+        global_batch_size=global_batch_size,
+        local_batch_size=local_batch_size,
+        selective_ac=selective_ac,
+        lr=lr,
+        converters=_mxfp8_converters(prequantize_weights=prequantize_weights),
     )
-    # Random init on c4_test, so only the tokenizer is needed and the in-repo one fits.
-    config.hf_assets_path = "./tests/assets/tokenizer"
-    return config
+
+
+def simple_fsdp_qwen3_0_6b_tp1_fsdp64_fullac_mxfp8() -> GraphTrainer.Config:
+    """No ``_mxfp8_wprequant`` sibling: that path needs a weight dim divisible by
+    ``dp_shard_degree * 32``, and 0.6B's MLP weights are (3072, 1024)."""
+    return _neuron_qwen3_simple_fsdp_mxfp8_config(
+        "0.6B", tensor_parallel_degree=1, global_batch_size=64, lr=3e-4
+    )
+
+
+def simple_fsdp_qwen3_1_7b_tp1_fsdp64_fullac_mxfp8() -> GraphTrainer.Config:
+    return simple_fsdp_qwen3_1_7b_tp1_fsdp64_fullac_mxfp8_wprequant()
+
+
+def simple_fsdp_qwen3_1_7b_tp1_fsdp64_fullac_mxfp8_wprequant() -> GraphTrainer.Config:
+    return _neuron_qwen3_simple_fsdp_mxfp8_config(
+        "1.7B",
+        tensor_parallel_degree=1,
+        global_batch_size=64,
+        prequantize_weights=True,
+    )
+
+
+def simple_fsdp_qwen3_4b_tp4_fsdp16_sac_mxfp8() -> GraphTrainer.Config:
+    return simple_fsdp_qwen3_4b_tp4_fsdp16_sac_mxfp8_wprequant()
+
+
+def simple_fsdp_qwen3_4b_tp4_fsdp16_sac_mxfp8_wprequant() -> GraphTrainer.Config:
+    return _neuron_qwen3_simple_fsdp_mxfp8_config(
+        "4B",
+        tensor_parallel_degree=4,
+        # The trn3 MXFP8 speed setting; uBS 2 at FSDP16 keeps gradient accumulation at 1.
+        global_batch_size=32,
+        local_batch_size=2,
+        selective_ac=True,
+        prequantize_weights=True,
+    )
+
+
+def simple_fsdp_qwen3_8b_tp1_fsdp64_fullac_mxfp8() -> GraphTrainer.Config:
+    return simple_fsdp_qwen3_8b_tp1_fsdp64_fullac_mxfp8_wprequant()
+
+
+def simple_fsdp_qwen3_8b_tp1_fsdp64_fullac_mxfp8_wprequant() -> GraphTrainer.Config:
+    return _neuron_qwen3_simple_fsdp_mxfp8_config(
+        "8B",
+        tensor_parallel_degree=1,
+        global_batch_size=64,
+        prequantize_weights=True,
+    )
+
+
+def simple_fsdp_qwen3_14b_tp4_fsdp16_fullac_mxfp8() -> GraphTrainer.Config:
+    return simple_fsdp_qwen3_14b_tp4_fsdp16_fullac_mxfp8_wprequant()
+
+
+def simple_fsdp_qwen3_14b_tp4_fsdp16_fullac_mxfp8_wprequant() -> GraphTrainer.Config:
+    return _neuron_qwen3_simple_fsdp_mxfp8_config(
+        "14B",
+        tensor_parallel_degree=4,
+        global_batch_size=16,
+        prequantize_weights=True,
+    )
+
+
+def simple_fsdp_qwen3_32b_tp4_fsdp16_fullac_mxfp8_wprequant() -> GraphTrainer.Config:
+    return _neuron_qwen3_simple_fsdp_mxfp8_config(
+        "32B",
+        tensor_parallel_degree=4,
+        global_batch_size=16,
+        prequantize_weights=True,
+    )

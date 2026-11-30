@@ -39,6 +39,7 @@ from torchtitan.models.common.token_dispatcher import (
     LocalTokenDispatcher,
     MinimalAsyncEPTokenDispatcher,
     NeuronEPTokenDispatcher,
+    TokenSwitchDispatcher,
 )
 from torchtitan.protocols.model_spec import ModelSpec
 from torchtitan.protocols.module import Module
@@ -340,8 +341,12 @@ def make_token_dispatcher_config(
     - "neuron_ep": Uses the Neuron NKI all-to-all-v kernels (permute_a2av /
       unpermute_a2av) for EP on Trainium; falls back to local dispatch when EP=1.
       The published packed kernels send only real per-destination rows and require
-      Trn3 LNC=2, EP >= 8, and num_local_experts == 1 (EP == num_experts).
-      Multi-local-expert regrouping is not supported.
+    Trn3 LNC=2, EP >= 8, and complete four-rank device groups.
+    For multiple local experts, NKILib exchanges per-expert counts and
+    regroups the packed receive buffer into local-expert-major order.
+    - "token_switch_neuron": "neuron_ep" with torch_neuronx's TokenSwitchNeuron
+      moving the rows. Set ``capacity_per_expert`` on the returned config before
+      parallelize; see ``TokenSwitchDispatcher``.
     DeepEP/HybridEP requires installation:
     https://github.com/deepseek-ai/DeepEP
 
@@ -383,16 +388,22 @@ def make_token_dispatcher_config(
         )
     elif comm_backend == "neuron_ep":
         # Neuron NKI all-to-all-v dispatcher (permute_a2av / unpermute_a2av):
-        # packed token-major transmission for num_local_experts == 1.
+        # packed token-major transmission plus expert regroup for NLE > 1.
         return NeuronEPTokenDispatcher.Config(
             num_experts=num_experts,
             top_k=top_k,
+        )
+    elif comm_backend == "token_switch_neuron":
+        return TokenSwitchDispatcher.Config(
+            num_experts=num_experts,
+            top_k=top_k,
+            hidden_dim=hidden_dim,
         )
     else:
         raise ValueError(
             f"Unknown comm_backend: '{comm_backend}'. "
             "Must be one of 'standard', 'deepep', 'hybridep', 'minimal_async_ep', "
-            "'neuron_ep'."
+            "'neuron_ep', 'token_switch_neuron'."
         )
 
 
