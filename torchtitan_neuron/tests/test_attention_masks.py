@@ -94,5 +94,113 @@ class TestGptOssAttentionMasks(unittest.TestCase):
         self.assertFalse(allowed(200, 201))
 
 
+class TestStaticVarlenMetadata(unittest.TestCase):
+    B, S = 4, 4096
+
+    @staticmethod
+    def _positions(doc_lens_per_row):
+        rows = [torch.cat([torch.arange(n) for n in lens]) for lens in doc_lens_per_row]
+        return torch.stack(rows)
+
+    def _metadata(self, positions):
+        from torchtitan.models.common.attention import (
+            create_varlen_metadata_for_document,
+        )
+
+        from torchtitan_neuron.models.common.varlen import static_varlen_metadata
+
+        meta = create_varlen_metadata_for_document(positions)
+        return meta, static_varlen_metadata(meta, *positions.shape)
+
+    def test_same_shape_and_max_for_any_document_count(self):
+        few = self._positions([[self.S]] * self.B)
+        many = self._positions([[1000, 1000, 2000, 96]] * self.B)
+        for positions in (few, many):
+            meta, static = self._metadata(positions)
+            self.assertEqual(static.cu_seq_q.shape, (self.B * self.S // 128 + 1,))
+            self.assertIs(static.cu_seq_q, static.cu_seq_k)
+            self.assertEqual((static.max_q, static.max_k), (self.S, self.S))
+            count = meta.cu_seq_q.numel()
+            self.assertTrue(torch.equal(static.cu_seq_q[:count], meta.cu_seq_q))
+            self.assertTrue(bool((static.cu_seq_q[count:] == self.B * self.S).all()))
+
+    def test_more_documents_than_capacity_pads_to_power_of_two(self):
+        positions = self._positions([[16] * (self.S // 16)] * self.B)
+        meta, static = self._metadata(positions)
+        self.assertEqual(meta.cu_seq_q.numel() - 1, self.B * self.S // 16)
+        self.assertEqual(static.cu_seq_q.shape, (1024 + 1,))
+        self.assertTrue(torch.equal(static.cu_seq_q, meta.cu_seq_q))
+
+    def _parallelized_masks(self, compile_config):
+        from torchtitan.models.common.attention import (
+            create_varlen_metadata_for_document,
+            VarlenAttention,
+        )
+
+        from torchtitan_neuron.models.common.varlen import with_host_varlen_metadata
+
+        seen_devices = []
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.inner = VarlenAttention(VarlenAttention.Config())
+
+            def get_attention_masks(self, positions):
+                seen_devices.append(positions.device)
+                return create_varlen_metadata_for_document(positions)
+
+        def parallelize(model, *, compile_config, training):
+            return model
+
+        model = with_host_varlen_metadata(parallelize)(
+            Model(), compile_config=compile_config, training=None
+        )
+        positions = self._positions([[1000, 1000, 2000, 96]] * self.B)
+        meta = create_varlen_metadata_for_document(positions)
+        return meta, model.get_attention_masks(positions=positions), seen_devices
+
+    def test_compiled_neuron_model_gets_static_host_metadata(self):
+        from torchtitan.config import CompileConfig
+
+        meta, seen, devices = self._parallelized_masks(
+            CompileConfig(enable=True, backend="neuron")
+        )
+        self.assertEqual(devices, [torch.device("cpu")])
+        self.assertEqual(seen.cu_seq_q.shape, (self.B * self.S // 128 + 1,))
+        self.assertIs(seen.cu_seq_q, seen.cu_seq_k)
+        self.assertEqual((seen.max_q, seen.max_k), (self.S, self.S))
+
+    def test_uncompiled_model_gets_static_host_metadata_with_real_max(self):
+        from torchtitan.config import CompileConfig
+
+        for config in (
+            CompileConfig(enable=False, backend="neuron"),
+            CompileConfig(enable=True, backend="inductor"),
+        ):
+            meta, seen, devices = self._parallelized_masks(config)
+            self.assertEqual(devices, [torch.device("cpu")])
+            count = meta.cu_seq_q.numel()
+            self.assertEqual(seen.cu_seq_q.shape, (self.B * self.S // 128 + 1,))
+            self.assertTrue(torch.equal(seen.cu_seq_q[:count], meta.cu_seq_q))
+            self.assertIs(seen.cu_seq_q, seen.cu_seq_k)
+            self.assertEqual((seen.max_q, seen.max_k), (meta.max_q, meta.max_k))
+            self.assertLess(seen.max_q, self.S)
+
+    def test_model_without_varlen_attention_is_unchanged(self):
+        from torchtitan.config import CompileConfig
+
+        from torchtitan_neuron.models.common.varlen import with_host_varlen_metadata
+
+        model = torch.nn.Linear(2, 2)
+        before = model.__dict__.copy()
+        out = with_host_varlen_metadata(lambda m, *, compile_config: m)(
+            model, compile_config=CompileConfig(enable=True, backend="neuron")
+        )
+        self.assertIs(out, model)
+        self.assertNotIn("get_attention_masks", out.__dict__)
+        self.assertEqual(set(out.__dict__), set(before))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -20,8 +20,16 @@ from torchtitan.hf_datasets.text_datasets import HuggingFaceTextDataLoader
 from torchtitan.models.common.config_utils import decoder_vocab_size
 from torchtitan.models.qwen3.config_registry import qwen3_30b_a3b, qwen3_32b
 from torchtitan.protocols.model_spec import ModelSpec
-from torchtitan.tools.profiler import Profiler
 from torchtitan.trainer import Trainer
+
+from torchtitan_neuron.models.common.recipes import (
+    MXFP8_ATTENTION_FQNS,
+    MXFP8_LAYER_LINEAR_FQNS,
+    neuron_tp4_fsdp16_trainer,
+    nki_wrapx_backend_options,
+    with_mxfp8,
+    with_neuron_fused_combine,
+)
 
 from . import model_registry
 from .nki_moe import BWMMGroupedExperts, to_nki_moe_config
@@ -144,22 +152,36 @@ def qwen3_nki_moe_config(
     return config
 
 
+def _qwen3_30b_a3b_tp4(config: Trainer.Config) -> Trainer.Config:
+    """The Qwen3-30B-A3B pipeline setup: TP4 x FSDP16 on one trn3 node at local batch 4
+    (global batch 64)."""
+    config.parallelism.tensor_parallel_degree = 4
+    config.training.local_batch_size = 4
+    return config
+
+
 def qwen3_30b_a3b_nki_fullac_eager() -> Trainer.Config:
-    return qwen3_nki_moe_config(
-        "30B-A3B",
-        compile_config=CompileConfig(enable=False, backend="neuron"),
+    return _qwen3_30b_a3b_tp4(
+        qwen3_nki_moe_config(
+            "30B-A3B",
+            compile_config=CompileConfig(enable=False, backend="neuron"),
+        )
     )
 
 
 def qwen3_30b_a3b_nki_fullac_compile() -> Trainer.Config:
-    return qwen3_nki_moe_config(
-        "30B-A3B",
-        compile_config=CompileConfig(
-            enable=True,
-            components=["model", "loss", "grad_clip"],
-            backend="neuron",
-        ),
+    config = _qwen3_30b_a3b_tp4(
+        qwen3_nki_moe_config(
+            "30B-A3B",
+            compile_config=CompileConfig(
+                enable=True,
+                components=["model", "loss", "grad_clip"],
+                backend="neuron",
+            ),
+        )
     )
+    config.parallelism.enable_async_tensor_parallel = True
+    return config
 
 
 def qwen3_235b_a22b_neuron() -> Trainer.Config:
@@ -186,7 +208,9 @@ def qwen3_235b_a22b_neuron() -> Trainer.Config:
         pipeline_parallel_degree=2,
         expert_parallel_degree=128,
     )
-    config.activation_checkpoint = SelectiveAC.Config()
+    # The neuron_ep MXFP8 experts size their kernel buffers for the worst-case EP
+    # receive; saving them costs ~0.9 GiB per layer and is slower than recomputing.
+    config.activation_checkpoint = SelectiveAC.Config(save_moe_expert_kernels=False)
     config.compile = CompileConfig(
         enable=True,
         components=["model", "loss", "grad_clip"],
@@ -511,47 +535,6 @@ def qwen3_235b_2layers_neuron_standard() -> Trainer.Config:
     return _qwen3_235b_4layers(moe_comm_backend="standard", n_layers=2)
 
 
-def qwen3_235b_4layers_ep64_nle1_neuron_ep() -> Trainer.Config:
-    return _qwen3_235b_4layers(
-        moe_comm_backend="neuron_ep",
-        ep_degree=64,
-        num_experts=64,
-        top_k=8,
-    )
-
-
-def qwen3_235b_4layers_ep64_nle1_neuron_ep_profile() -> Trainer.Config:
-    config = qwen3_235b_4layers_ep64_nle1_neuron_ep()
-    config.training.steps = 8
-    config.profiler = Profiler.Config(
-        enable_profiling=True,
-        profile_freq=6,
-        profiler_warmup=2,
-        profiler_active=1,
-    )
-    return config
-
-
-def qwen3_235b_4layers_ep64_nle1_tp4_neuron_ep() -> Trainer.Config:
-    return _qwen3_235b_4layers(
-        moe_comm_backend="neuron_ep",
-        ep_degree=64,
-        num_experts=64,
-        top_k=8,
-        tp_degree=4,
-    )
-
-
-def qwen3_235b_4layers_ep64_nle1_tp4_neuron_ep_compile() -> Trainer.Config:
-    config = qwen3_235b_4layers_ep64_nle1_tp4_neuron_ep()
-    config.compile = CompileConfig(
-        enable=True,
-        components=["loss"],
-        backend="neuron",
-    )
-    return config
-
-
 def qwen3_235b_6layers_ep64_nle1_tp4_neuron_ep() -> Trainer.Config:
     config = _qwen3_235b_4layers(
         moe_comm_backend="neuron_ep",
@@ -562,7 +545,9 @@ def qwen3_235b_6layers_ep64_nle1_tp4_neuron_ep() -> Trainer.Config:
         tp_degree=4,
     )
     config.training.seq_len = 4096
-    config.activation_checkpoint = SelectiveAC.Config()
+    # The neuron_ep MXFP8 experts size their kernel buffers for the worst-case EP
+    # receive; saving them costs ~0.9 GiB per layer and is slower than recomputing.
+    config.activation_checkpoint = SelectiveAC.Config(save_moe_expert_kernels=False)
     return config
 
 
@@ -586,12 +571,21 @@ def qwen3_235b_6layers_ep128_nle1_tp4_neuron_ep_compile() -> Trainer.Config:
         tp_degree=4,
     )
     config.training.seq_len = 4096
-    config.activation_checkpoint = SelectiveAC.Config()
+    # The neuron_ep MXFP8 experts size their kernel buffers for the worst-case EP
+    # receive; saving them costs ~0.9 GiB per layer and is slower than recomputing.
+    config.activation_checkpoint = SelectiveAC.Config(save_moe_expert_kernels=False)
     config.compile = CompileConfig(
         enable=True,
         components=["model", "loss"],
         backend="neuron",
     )
+    return config
+
+
+def qwen3_235b_6layers_ep64_nle2_tp4_neuron_ep_compile() -> Trainer.Config:
+    """The EP128 recipe at EP64: two local experts per rank, on one Trn3 node."""
+    config = qwen3_235b_6layers_ep128_nle1_tp4_neuron_ep_compile()
+    config.parallelism.expert_parallel_degree = 64
     return config
 
 
@@ -651,8 +645,8 @@ def qwen3_8b_mxfp8() -> Trainer.Config:
     """qwen3-8B MXFP8 on all in-layer linears (attention + FFN); LM head stays bf16.
 
     Inherits ``qwen3_8b_tp4_fsdp16_sac`` (SDPA + prefix RoPE cache, TP4 x FSDP16,
-    SelectiveAC) and only attaches ``MXFP8LinearConverter`` (``fqns=["layers"]``,
-    ``kernel_preference="neuron"``).
+    SelectiveAC) and only attaches ``MXFP8LinearConverter`` (``fqns=["layers"]``, the
+    NKI wrapX layout).
     """
     config = qwen3_8b_tp4_fsdp16_sac()
     model_compile_enabled = (
@@ -661,10 +655,232 @@ def qwen3_8b_mxfp8() -> Trainer.Config:
     config.model_spec.model = (
         MXFP8LinearConverter.Config(
             fqns=["layers"],
-            kernel_preference="neuron",
             model_compile_enabled=model_compile_enabled,
+            backend_options=nki_wrapx_backend_options(),
         )
         .build()
         .convert(config.model_spec.model)
     )
     return config
+
+
+# --- MXFP8 siblings of the bf16 recipes above (trn3 only) ---
+# A sibling that sets its own batch, TP or async TP uses the trn3 MXFP8 speed settings.
+
+
+def qwen3_0_6b_tp1_fsdp64_sac_eager_mxfp8() -> Trainer.Config:
+    """``qwen3_0_6b_tp1_fsdp64_sac_eager`` at local batch 4 (global 256) with MXFP8 linears."""
+    config = qwen3_0_6b_tp1_fsdp64_sac_eager()
+    config.training.local_batch_size = 4
+    config.training.global_batch_size = 256
+    return with_mxfp8(config, MXFP8_LAYER_LINEAR_FQNS)
+
+
+def qwen3_0_6b_tp1_fsdp64_fullac_compile_mxfp8() -> Trainer.Config:
+    """``qwen3_0_6b_tp1_fsdp64_fullac_compile`` at local batch 4 (global 256) with MXFP8 linears."""
+    config = qwen3_0_6b_tp1_fsdp64_fullac_compile()
+    config.training.local_batch_size = 4
+    config.training.global_batch_size = 256
+    return with_mxfp8(config, MXFP8_LAYER_LINEAR_FQNS)
+
+
+def qwen3_1_7b_tp1_fsdp64_fullac_eager_mxfp8() -> Trainer.Config:
+    """``qwen3_1_7b_tp1_fsdp64_fullac_eager`` at local batch 4 (global 256) with MXFP8 linears."""
+    config = qwen3_1_7b_tp1_fsdp64_fullac_eager()
+    config.training.local_batch_size = 4
+    config.training.global_batch_size = 256
+    return with_mxfp8(config, MXFP8_LAYER_LINEAR_FQNS)
+
+
+def qwen3_1_7b_tp1_fsdp64_fullac_compile_mxfp8() -> Trainer.Config:
+    """``qwen3_1_7b_tp1_fsdp64_fullac_compile`` at local batch 4 (global 256) with MXFP8 linears."""
+    config = qwen3_1_7b_tp1_fsdp64_fullac_compile()
+    config.training.local_batch_size = 4
+    config.training.global_batch_size = 256
+    return with_mxfp8(config, MXFP8_LAYER_LINEAR_FQNS)
+
+
+def qwen3_4b_tp4_fsdp16_sac_eager_mxfp8() -> Trainer.Config:
+    """``qwen3_4b_tp4_fsdp16_sac_eager`` at local batch 2 (global 32) with MXFP8 linears."""
+    config = qwen3_4b_tp4_fsdp16_sac_eager()
+    config.training.local_batch_size = 2
+    config.training.global_batch_size = 32
+    return with_mxfp8(config, MXFP8_LAYER_LINEAR_FQNS)
+
+
+def qwen3_4b_tp4_fsdp16_sac_compile_mxfp8() -> Trainer.Config:
+    """``qwen3_4b_tp4_fsdp16_sac_compile`` at local batch 2 (global 32) with MXFP8 linears."""
+    config = qwen3_4b_tp4_fsdp16_sac_compile()
+    config.training.local_batch_size = 2
+    config.training.global_batch_size = 32
+    return with_mxfp8(config, MXFP8_LAYER_LINEAR_FQNS)
+
+
+def qwen3_8b_tp1_fsdp64_fullac_eager_mxfp8() -> Trainer.Config:
+    return with_mxfp8(qwen3_8b_tp1_fsdp64_fullac_eager(), MXFP8_LAYER_LINEAR_FQNS)
+
+
+def qwen3_8b_tp1_fsdp64_fullac_compile_mxfp8() -> Trainer.Config:
+    return with_mxfp8(qwen3_8b_tp1_fsdp64_fullac_compile(), MXFP8_LAYER_LINEAR_FQNS)
+
+
+def qwen3_14b_tp4_fsdp16_fullac_eager_mxfp8() -> Trainer.Config:
+    return with_mxfp8(qwen3_14b_tp4_fsdp16_fullac_eager(), MXFP8_LAYER_LINEAR_FQNS)
+
+
+def qwen3_14b_tp4_fsdp16_fullac_compile_mxfp8() -> Trainer.Config:
+    return with_mxfp8(qwen3_14b_tp4_fsdp16_fullac_compile(), MXFP8_LAYER_LINEAR_FQNS)
+
+
+def qwen3_32b_tp4_fsdp16_fullac_eager_mxfp8() -> Trainer.Config:
+    return with_mxfp8(qwen3_32b_tp4_fsdp16_fullac_eager(), MXFP8_LAYER_LINEAR_FQNS)
+
+
+def qwen3_32b_tp4_fsdp16_fullac_compile_mxfp8() -> Trainer.Config:
+    return with_mxfp8(qwen3_32b_tp4_fsdp16_fullac_compile(), MXFP8_LAYER_LINEAR_FQNS)
+
+
+def qwen3_30b_a3b_nki_fullac_eager_mxfp8() -> Trainer.Config:
+    """``qwen3_30b_a3b_nki_fullac_eager`` with MXFP8 attention and experts."""
+    return with_mxfp8(
+        qwen3_30b_a3b_nki_fullac_eager(),
+        MXFP8_ATTENTION_FQNS,
+        moe_experts=True,
+        moe_tuning="qwen3_30b_a3b_tp4_b512_1x32",
+    )
+
+
+def qwen3_30b_a3b_nki_fullac_compile_mxfp8() -> Trainer.Config:
+    """``qwen3_30b_a3b_nki_fullac_compile`` with MXFP8 attention and experts."""
+    return with_mxfp8(
+        qwen3_30b_a3b_nki_fullac_compile(),
+        MXFP8_ATTENTION_FQNS,
+        moe_experts=True,
+        moe_tuning="qwen3_30b_a3b_tp4_b512_1x32",
+    )
+
+
+def qwen3_30b_a3b_nki_fullac_eager_mxfp8_mlir() -> Trainer.Config:
+    """``qwen3_30b_a3b_nki_fullac_eager_mxfp8`` with the attention linears over the MLIR
+    lowering; the experts stay on the NKI kernels."""
+    return with_mxfp8(
+        qwen3_30b_a3b_nki_fullac_eager(),
+        MXFP8_ATTENTION_FQNS,
+        moe_experts=True,
+        moe_tuning="qwen3_30b_a3b_tp4_b512_1x32",
+        linear_lowering="mlir",
+    )
+
+
+def _qwen3_30b_a3b_tp2_sac(config):
+    """The trn3 MXFP8 speed settings of the Qwen3-30B-A3B TP2 pipeline entries: TP2,
+    SelectiveAC and local batch 2, so FSDP32 on one node keeps global batch 64."""
+    config.parallelism.tensor_parallel_degree = 2
+    config.activation_checkpoint = SelectiveAC.Config()
+    config.training.local_batch_size = 2
+    return config
+
+
+def qwen3_30b_a3b_nki_tp2_fsdp32_sac_eager_mxfp8() -> Trainer.Config:
+    """``qwen3_30b_a3b_nki_fullac_eager`` at TP2, SelectiveAC and local batch 2, MXFP8
+    attention and experts."""
+    return with_mxfp8(
+        _qwen3_30b_a3b_tp2_sac(qwen3_30b_a3b_nki_fullac_eager()),
+        MXFP8_ATTENTION_FQNS,
+        moe_experts=True,
+        moe_tuning="qwen3_30b_a3b_tp2_b256_1x32",
+    )
+
+
+def qwen3_30b_a3b_nki_tp2_fsdp32_sac_eager_mxfp8_mlir() -> Trainer.Config:
+    """``qwen3_30b_a3b_nki_tp2_fsdp32_sac_eager_mxfp8`` with the attention linears over
+    the MLIR lowering."""
+    return with_mxfp8(
+        _qwen3_30b_a3b_tp2_sac(qwen3_30b_a3b_nki_fullac_eager()),
+        MXFP8_ATTENTION_FQNS,
+        moe_experts=True,
+        moe_tuning="qwen3_30b_a3b_tp2_b256_1x32",
+        linear_lowering="mlir",
+    )
+
+
+def qwen3_30b_a3b_nki_tp2_fsdp32_sac_compile_mxfp8() -> Trainer.Config:
+    """``qwen3_30b_a3b_nki_fullac_compile`` at async TP2, SelectiveAC and local batch 2,
+    MXFP8 attention and experts."""
+    config = _qwen3_30b_a3b_tp2_sac(qwen3_30b_a3b_nki_fullac_compile())
+    return with_mxfp8(
+        config,
+        MXFP8_ATTENTION_FQNS,
+        moe_experts=True,
+        moe_tuning="qwen3_30b_a3b_tp2_b256_1x32",
+    )
+
+
+# The Qwen3-235B neuron_ep recipes' MXFP8 siblings: MXFP8 attention linears and experts
+# (bf16 expert weights). Their tuning follows the balanced block size: 4096 rows at EP64
+# and EP128 with one local expert, 2048 with two (NLE2). The 4-layer, 512-token recipes
+# run other blocks and ship no tuning. The PP2 recipes (qwen3_235b_a22b_neuron and the
+# 6-layer PP2 ones) have no MXFP8 sibling.
+_QWEN3_235B_B4096 = "qwen3_235b_a22b_tp4_b4096_1x32"
+_QWEN3_235B_B2048 = "qwen3_235b_a22b_tp4_b2048_1x32"
+
+
+def _qwen3_235b_mxfp8(config: Trainer.Config, moe_tuning: str | None) -> Trainer.Config:
+    return with_mxfp8(
+        config, MXFP8_ATTENTION_FQNS, moe_experts=True, moe_tuning=moe_tuning
+    )
+
+
+def qwen3_235b_6layers_ep64_nle1_tp4_neuron_ep_mxfp8() -> Trainer.Config:
+    return _qwen3_235b_mxfp8(
+        qwen3_235b_6layers_ep64_nle1_tp4_neuron_ep(),
+        _QWEN3_235B_B4096,
+    )
+
+
+def qwen3_235b_6layers_ep64_nle1_tp4_neuron_ep_compile_mxfp8() -> Trainer.Config:
+    return _qwen3_235b_mxfp8(
+        qwen3_235b_6layers_ep64_nle1_tp4_neuron_ep_compile(),
+        _QWEN3_235B_B4096,
+    )
+
+
+def qwen3_235b_6layers_ep128_nle1_tp4_neuron_ep_compile_mxfp8() -> Trainer.Config:
+    return _qwen3_235b_mxfp8(
+        qwen3_235b_6layers_ep128_nle1_tp4_neuron_ep_compile(),
+        _QWEN3_235B_B4096,
+    )
+
+
+def qwen3_235b_6layers_ep64_nle2_tp4_neuron_ep_compile_mxfp8() -> Trainer.Config:
+    """Two local experts per rank: needs the multi-expert MXFP8 MoE kernels."""
+    return _qwen3_235b_mxfp8(
+        qwen3_235b_6layers_ep64_nle2_tp4_neuron_ep_compile(),
+        _QWEN3_235B_B2048,
+    )
+
+
+def qwen3_235b_94layers_ep128_tp4_fsdp64_pp1_4k_neuron_ep_compile_mxfp8() -> (
+    Trainer.Config
+):
+    return _qwen3_235b_mxfp8(
+        qwen3_235b_94layers_ep128_tp4_fsdp64_pp1_4k_neuron_ep_compile(),
+        _QWEN3_235B_B4096,
+    )
+
+
+def qwen3_30b_a3b_stock_gmm_tp4_fsdp16() -> Trainer.Config:
+    """Qwen3-30B-A3B with the stock grouped_mm MoE, TP4 x FSDP16, eager."""
+    return neuron_tp4_fsdp16_trainer(
+        model_registry("30B-A3B"),
+        lr=3e-4,
+        lr_scheduler=LRSchedulersContainer.Config(warmup_steps=10),
+        training=TrainingConfig(
+            local_batch_size=4, global_batch_size=64, seq_len=4096, steps=10
+        ),
+    )
+
+
+def qwen3_30b_a3b_stock_gmm_fused_combine_tp4_fsdp16() -> Trainer.Config:
+    """``qwen3_30b_a3b_stock_gmm_tp4_fsdp16`` with the fused Neuron MoE combine."""
+    return with_neuron_fused_combine(qwen3_30b_a3b_stock_gmm_tp4_fsdp16())

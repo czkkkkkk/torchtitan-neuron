@@ -6,10 +6,12 @@
 # Licensed under the BSD-3-Clause license.
 
 import unittest
+import unittest.mock
 from copy import deepcopy
 
 import torch
 from torch.utils.flop_counter import FlopCounterMode
+from torchtitan.distributed import activation_checkpoint as ac_module
 from torchtitan.distributed.activation_checkpoint import (
     ActivationCheckpointing,
     FullAC,
@@ -327,6 +329,24 @@ class TestApplyAC(unittest.TestCase):
                 force_recompute_mm_shapes_by_fqns=[],
                 matmul_recompute_freq=-1,
             ).build().apply(ToyModule())
+
+    def test_save_moe_expert_kernels(self):
+        # The Neuron MoE expert ops are not registered off Neuron; stand one in.
+        lib = torch.library.Library("sac_test_moe", "DEF")  # noqa: TOR901
+        lib.define("experts(Tensor x) -> Tensor")
+        expert_op = torch.ops.sac_test_moe.experts.default
+        with unittest.mock.patch.object(
+            ac_module,
+            "_MOE_EXPERT_KERNEL_OPS",
+            ((torch.ops, "sac_test_moe.experts.default"),),
+        ):
+            saved = SelectiveAC.Config().build().get_save_ops()
+            recomputed = (
+                SelectiveAC.Config(save_moe_expert_kernels=False).build().get_save_ops()
+            )
+        self.assertIn(expert_op, saved)
+        self.assertNotIn(expert_op, recomputed)
+        self.assertEqual(saved - recomputed, {expert_op})
 
     def test_selective_ac_policy_captures_no_config(self):
         # torch.compile precompile pickles what the guard state reaches, including

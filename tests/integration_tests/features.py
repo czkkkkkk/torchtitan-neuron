@@ -591,7 +591,6 @@ def build_features_test_list() -> list[OverrideDefinitions]:
             "Override: swap FeedForward with fused SwiGLU (FSDP2 + TP2)",
             "override_fused_swiglu",
             ngpu=4,
-            skip_neuron=True,
         ),
         OverrideDefinitions(
             [
@@ -606,7 +605,6 @@ def build_features_test_list() -> list[OverrideDefinitions]:
             "(FSDP2 + TP2 dense, EP4 sparse)",
             "override_fused_grouped_experts",
             ngpu=4,
-            skip_neuron=True,
         ),
         # NOTE: below are tests which require config change that cannot be done
         #       via CLI overrides, so remain llama3 specific
