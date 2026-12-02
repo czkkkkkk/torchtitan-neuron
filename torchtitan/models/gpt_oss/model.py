@@ -56,6 +56,9 @@ class ScaledBiasRowwiseLinear(Linear):
     from Replicate -> storage-time Partial.
     """
 
+    # Opts in to MXFP8LinearConverter: the only matmul is _linear (not inherited).
+    quantizable_matmul = True
+
     @dataclass(kw_only=True, slots=True)
     class Config(Linear.Config):
         pass
@@ -78,6 +81,11 @@ class ScaledBiasRowwiseLinear(Linear):
         # Replicate on TP and its gradient is never summed across ranks, so each
         # rank must hold the full (identical) bias gradient, not grad/TP.
         bias = _ForwardOnlyScale.apply(bias, 1.0 / self.tp_degree)
+        return self._linear(input, weight, bias)
+
+    def _linear(
+        self, input: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+    ) -> torch.Tensor:
         return F.linear(input, weight, bias)
 
 

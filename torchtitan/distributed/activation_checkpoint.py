@@ -29,6 +29,25 @@ from torchtitan.config import Configurable
 from torchtitan.tools.logging import logger
 
 
+# Neuron MXFP8 MoE expert kernels. Saving their output and gate/up checkpoint keeps
+# the backward from re-running the forward kernel (see
+# ``SelectiveAC.Config.save_moe_expert_kernels``).
+_MOE_EXPERT_KERNEL_OPS = (
+    (torch.ops, "neuron_moe.mxfp8_moe_fwd.default"),
+    (torch.ops, "neuron_moe.mxfp8_moe_fwd_prequantized.default"),
+)
+
+
+def _resolve_op(root, path: str):
+    """The op at ``root.<path>``, or None when it is not registered."""
+    try:
+        for part in path.split("."):
+            root = getattr(root, part)
+    except AttributeError:
+        return None
+    return root
+
+
 def _get_default_save_ops() -> set:
     """Returns the default set of ops whose activations should be saved
     (compute + comm).
@@ -57,6 +76,7 @@ def _get_default_save_ops() -> set:
         (torch.ops, "neuron.fused_quantize_mx_scaled_mm.default"),
         (torch.ops, "neuron.prequantized_mx_scaled_mm_nki.default"),
         (torch.ops, "neuron.fused_quantize_mx_scaled_mm_nki.default"),
+        *_MOE_EXPERT_KERNEL_OPS,
         # topk can be non-deterministic; save to keep MoE expert assignments
         # stable between forward and recompute.
         torch.ops.aten.topk.default,
@@ -82,13 +102,9 @@ def _get_default_save_ops() -> set:
         ops = {}
         for spec in op_specs:
             if isinstance(spec, tuple):
-                obj, path = spec
-                try:
-                    for part in path.split("."):
-                        obj = getattr(obj, part)
+                obj = _resolve_op(*spec)
+                if obj is not None:
                     ops[obj] = CheckpointPolicy.MUST_SAVE
-                except AttributeError:
-                    pass
             else:
                 ops[spec] = CheckpointPolicy.MUST_SAVE
         return ops
@@ -226,10 +242,26 @@ class SelectiveAC(ActivationCheckpointing):
         recomputed regardless of this value. Must be >= 0.
         """
 
+        save_moe_expert_kernels: bool = True
+        """
+        Save the outputs of the fused Neuron MXFP8 MoE expert kernels
+        (``neuron_moe.mxfp8_moe_fwd*``: the expert output and the gate/up
+        checkpoint). ``False`` recomputes the expert forward in the backward
+        instead, as SelectiveAC already does for experts that run as unlisted
+        kernels (e.g. the BF16 NKI experts), so both precisions save the same ops.
+        The Qwen3-235B neuron_ep recipes set ``False``: their expert kernel buffers
+        are sized for the worst-case expert-parallel receive.
+        """
+
     def get_save_ops(self) -> set:
         """Returns the set of ops whose activations should be saved. Override
         to customize the save set."""
-        return _get_default_save_ops()
+        save_ops = _get_default_save_ops()
+        if not cast("SelectiveAC.Config", self.config).save_moe_expert_kernels:
+            save_ops -= {
+                _resolve_op(root, path) for root, path in _MOE_EXPERT_KERNEL_OPS
+            }
+        return save_ops
 
     def _wrap_block(
         self, module: nn.Module, *, base_fqn: str | None = None

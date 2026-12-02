@@ -120,17 +120,31 @@ class TestFlexNKILoweringOnNeuron(unittest.TestCase):
             "(no fallback)",
         )
 
-    def test_dynamic_document_mask_falls_back(self):
-        # A mask_mod that indexes a captured tensor is dynamic -> NKI cannot
-        # statically evaluate it.
+    def test_dynamic_document_mask_takes_the_document_route(self):
+        # torch_neuronx's document route runs a packed-document mask on the varlen
+        # kernels, so it never reaches the NKI-lowering pass's fallback.
         doc_ids = torch.zeros(self.S, dtype=torch.int32, device="neuron")
         doc_ids[self.S // 2 :] = 1
 
         def document(b, h, q_idx, kv_idx):
             return (q_idx >= kv_idx) & (doc_ids[q_idx] == doc_ids[kv_idx])
 
-        self.assertFalse(
+        self.assertTrue(
             self._run_flex(document),
+            "packed-document mask_mod should take the document route (no fallback)",
+        )
+
+    def test_dynamic_mask_falls_back(self):
+        # A captured-tensor mask the document route does not match is dynamic ->
+        # NKI cannot statically evaluate it.
+        keep = torch.ones(self.S, dtype=torch.bool, device="neuron")
+        keep[self.S // 4 :: 2] = False
+
+        def key_padding(b, h, q_idx, kv_idx):
+            return (q_idx >= kv_idx) & keep[kv_idx]
+
+        self.assertFalse(
+            self._run_flex(key_padding),
             "dynamic (captured-tensor) mask_mod is expected to fall back from NKI",
         )
 

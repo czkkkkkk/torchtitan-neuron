@@ -60,6 +60,18 @@ exclude = ["*.tests", "*.tests.*"]
 
 [tool.setuptools.package-data]
 "torchtitan" = ["assets/**/*"]
+"torchtitan_neuron" = [
+    # The MXFP8 MoE kernel tunings the recipes read (models/common/recipes.py).
+    "models/common/mxfp8_moe_tunings/*.json",
+    "tests/__init__.py",
+    "tests/conftest.py",
+    "tests/neuron_ep_test_utils.py",
+    "tests/test_ep_dispatcher.py",
+    "tests/test_ep_kernels.py",
+    "_repo_root/run_train.sh",
+    "_repo_root/tests/__init__.py",
+    "_repo_root/tests/integration_tests/*.py",
+]
 
 [tool.pytest.ini_options]
 addopts = ["--showlocals"]  # show local variables in tracebacks

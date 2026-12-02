@@ -7,6 +7,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cache
 from typing import Literal
 
 import nki.language as nl
@@ -46,12 +47,16 @@ from torchtitan.models.common.moe import (
     MoE,
     TokenChoiceTopKRouter,
 )
+from torchtitan.models.common.token_dispatcher import (
+    NeuronEPDispatchMetadata,
+    NeuronEPTokenDispatcher,
+    TokenSwitchDispatchMetadata,
+)
 from torchtitan.protocols.module import Module
 from torchtitan.protocols.sharding import LocalMapConfig, ShardingConfig
 
 
 BLOCK_SIZE = 512
-EP_BLOCK_SIZE = 256
 LNC = (int(get_logical_neuron_cores()),)
 
 wrapped_moe_fwd = wrap_nki(blockwise_mm_baseline_shard_hidden)
@@ -105,17 +110,16 @@ def nki_fwd(
     tokens = hidden_states.shape[0]
     num_experts = masked_scores.shape[1]
     hidden_dim_tp = down_proj_weight.shape[1]
-    # At most one affinity can exist per local expert for a token row. For
-    # neuron_ep, masked_scores describes the post-dispatch local experts.
+    # At most one affinity can exist per expert for a token row.
     max_affinities_per_row = min(top_k, num_experts)
     num_blocks = (
         tokens * max_affinities_per_row + block_size - 1
     ) // block_size + num_experts
 
     if num_experts == 1:
-        # find_nonzero_indices requires the expert dimension to be divisible
-        # across LNC2. Dispatched nle=1 inputs are already expert-major, so the
-        # block metadata is an identity mapping and needs no NKI preprocessing.
+        # find_nonzero_indices needs the expert dimension to split across LNC2,
+        # so it cannot take a single expert. With one expert every row maps to
+        # expert 0 in order; rows it does not route carry a zero affinity.
         token_position_to_id, block_to_expert = _single_expert_block_metadata(
             tokens,
             num_blocks,
@@ -333,6 +337,548 @@ def _backward(ctx, *grad_outputs):
 nki_fwd.register_autograd(_backward, setup_context=_setup_context)
 
 
+@cache
+def _packed_kernels():
+    """Import the packed one-expert kernels on first use.
+
+    Only neuron_ep needs them, so the non-EP NKI MoE path imports without them.
+    """
+    import nki
+    from nkilib.experimental.moe.bwd.bwmm_bwd_packed import blockwise_mm_bwd_packed
+    from nkilib.experimental.moe.forward.bwmm_shard_on_I_packed import (
+        blockwise_mm_shard_on_I_packed,
+    )
+
+    @nki.jit
+    def blockwise_mm_bwd_packed_unit_affinity(
+        hidden_states,
+        gate_up_proj_weight,
+        down_proj_weight,
+        gate_up_proj_act_checkpoint_T,
+        output_hidden_states_grad,
+        packed_valid_token_count,
+        packed_active_block_count,
+        block_size,
+        hidden_states_grad_out,
+        gate_up_proj_weight_grad_out,
+        down_proj_weight_grad_out,
+        packed_block_expert=None,
+        packed_block_row_start=None,
+    ):
+        """The packed backward without affinities, returning only its three grads.
+
+        Without affinities the kernel returns None for the affinity gradient.
+        wrap_nki drops a None output but numbers the caller-owned outputs it
+        aliases by their place in the kernel's return tuple, so a None before
+        them would shift the aliasing; this wrapper returns no None.
+        """
+        hidden_states_grad, _, gate_up_proj_weight_grad, down_proj_weight_grad = (
+            blockwise_mm_bwd_packed(
+                hidden_states,
+                None,
+                gate_up_proj_weight,
+                down_proj_weight,
+                gate_up_proj_act_checkpoint_T,
+                # Without affinities the backward reads no down checkpoint.
+                None,
+                output_hidden_states_grad,
+                packed_valid_token_count,
+                packed_active_block_count,
+                block_size,
+                activation_type=ActFnType.SiLU,
+                skip_gate_proj=False,
+                compute_dtype=nl.bfloat16,
+                accumulation_dtype=nl.float32,
+                hidden_states_grad_out=hidden_states_grad_out,
+                packed_block_expert=packed_block_expert,
+                packed_block_row_start=packed_block_row_start,
+                gate_up_proj_weight_grad_out=gate_up_proj_weight_grad_out,
+                down_proj_weight_grad_out=down_proj_weight_grad_out,
+            )
+        )
+        return hidden_states_grad, gate_up_proj_weight_grad, down_proj_weight_grad
+
+    return {
+        "fwd": wrap_nki(blockwise_mm_shard_on_I_packed),
+        "bwd": wrap_nki(blockwise_mm_bwd_packed_unit_affinity),
+    }
+
+
+def _packed_bwd_buffers(
+    hidden_states: torch.Tensor,
+    gate_up_proj_weight: torch.Tensor,
+    down_proj_weight: torch.Tensor,
+) -> tuple[torch.Tensor, ...]:
+    """Caller-owned packed backward results: hidden-state, gate/up and down grads.
+
+    The kernel writes every element the caller reads, so their values do not
+    matter. The hidden-state gradient is NaN-filled rather than torch.empty: an
+    empty buffer of the forward output's shape and dtype is the same constant
+    as the forward's output buffer, and the compiler merged the two, so the
+    recomputed forward output read in the backward was overwritten by this
+    gradient.
+    """
+    return (
+        torch.full_like(hidden_states, float("nan")),
+        torch.empty_like(gate_up_proj_weight),
+        torch.empty_like(down_proj_weight),
+    )
+
+
+_PACKED_BWD_MUTATES = {
+    "hidden_states_grad_out",
+    "gate_up_proj_weight_grad_out",
+    "down_proj_weight_grad_out",
+}
+
+
+def _packed_block_counts(
+    num_received_tokens_E: torch.Tensor, num_blocks: int, block_size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-block valid-row counts [N, 1] and the live-block count [1, 1] (int32)."""
+    received = num_received_tokens_E.to(torch.int32).reshape(1, 1)
+    block_starts = (
+        torch.arange(num_blocks, device=received.device, dtype=torch.int32) * block_size
+    ).reshape(num_blocks, 1)
+    valid_token_count = (received - block_starts).clamp(min=0, max=block_size)
+    active_block_count = (received + block_size - 1) // block_size
+    return valid_token_count, active_block_count
+
+
+# The packed kernels write their outputs through dynamic block offsets into
+# caller-owned buffers, declared in mutates_args. Kernel-allocated outputs were
+# wrong when activation checkpointing recomputed the forward in the backward
+# graph. Equal-shaped caller buffers of separate calls were merged under
+# torch.compile even so, so all local experts run in one call
+# (_PackedMultiExpertBwmm) rather than one call per expert. The backward's
+# outputs are caller-owned too: neuronx-cc placed the kernel's internal fp32
+# weight-gradient accumulators inside its own kernel-allocated hidden-state
+# gradient (NaN gradients with one block per weight-gradient group), so the
+# kernel allocates no HBM result for its scratch to land on. The accumulators
+# stay internal: a buffer the kernel writes but does not return is a read-only
+# input (a constant) to the compiler. With unit affinity there is no affinity
+# gradient and no down-projection checkpoint: the backward reads the
+# checkpoint only for the affinity gradient, so the kernels skip both.
+@nki_op(
+    "qwen3_nki_moe::nki_moe_packed_fwd",
+    mutates_args={"output_out", "gate_up_activations_out"},
+)
+def _nki_packed_fwd_op(
+    hidden_states: torch.Tensor,
+    gate_up_proj_weight: torch.Tensor,
+    down_proj_weight: torch.Tensor,
+    num_received_tokens_E: torch.Tensor,
+    output_out: torch.Tensor,
+    gate_up_activations_out: torch.Tensor,
+    block_size: int,
+) -> None:
+    kernels = _packed_kernels()
+    valid_token_count, active_block_count = _packed_block_counts(
+        num_received_tokens_E, hidden_states.shape[0] // block_size, block_size
+    )
+    kernels["fwd"][LNC](
+        hidden_states,
+        # The dispatcher combine applies the routing scores, so every row has
+        # affinity one: the kernels skip the affinity.
+        None,
+        gate_up_proj_weight,
+        down_proj_weight,
+        valid_token_count,
+        active_block_count,
+        block_size,
+        activation_function=ActFnType.SiLU,
+        skip_gate_proj=False,
+        compute_dtype=nl.bfloat16,
+        accumulation_dtype=nl.float32,
+        checkpoint_activation=True,
+        output_out=output_out,
+        gate_up_activations_T_out=gate_up_activations_out,
+    )
+
+
+@nki_op("qwen3_nki_moe::nki_moe_packed_bwd", mutates_args=_PACKED_BWD_MUTATES)
+def _nki_packed_bwd_op(
+    hidden_states: torch.Tensor,
+    gate_up_proj_weight: torch.Tensor,
+    down_proj_weight: torch.Tensor,
+    gate_up_activations: torch.Tensor,
+    grad_output: torch.Tensor,
+    num_received_tokens_E: torch.Tensor,
+    hidden_states_grad_out: torch.Tensor,
+    gate_up_proj_weight_grad_out: torch.Tensor,
+    down_proj_weight_grad_out: torch.Tensor,
+    block_size: int,
+) -> None:
+    """Writes the hidden-state and weight grads into the caller's buffers.
+
+    Unit affinity: there is no affinity gradient.
+    """
+    kernels = _packed_kernels()
+    valid_token_count, active_block_count = _packed_block_counts(
+        num_received_tokens_E, hidden_states.shape[0] // block_size, block_size
+    )
+    kernels["bwd"][LNC](
+        hidden_states,
+        gate_up_proj_weight,
+        down_proj_weight,
+        gate_up_activations,
+        grad_output,
+        valid_token_count,
+        active_block_count,
+        block_size,
+        hidden_states_grad_out,
+        gate_up_proj_weight_grad_out,
+        down_proj_weight_grad_out,
+    )
+
+
+class _PackedBwmm(torch.autograd.Function):
+    """Packed shard-on-I BWMM forward and backward over caller-owned buffers."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        gate_up_proj_weight: torch.Tensor,
+        down_proj_weight: torch.Tensor,
+        num_received_tokens_E: torch.Tensor,
+        block_size: int,
+    ) -> torch.Tensor:
+        num_blocks = hidden_states.shape[0] // block_size
+        device = hidden_states.device
+        # The kernel writes every row up to the end of the last received block,
+        # and nothing reads past it: combine sends only the received rows and the
+        # backward reads only the received blocks. So the buffers are not zeroed.
+        output = torch.empty_like(hidden_states)
+        gate_up_activations = torch.empty(
+            (num_blocks, 2, down_proj_weight.shape[1], block_size),
+            device=device,
+            dtype=gate_up_proj_weight.dtype,
+        )
+        _nki_packed_fwd_op(
+            hidden_states,
+            gate_up_proj_weight,
+            down_proj_weight,
+            num_received_tokens_E,
+            output,
+            gate_up_activations,
+            block_size,
+        )
+        ctx.save_for_backward(
+            hidden_states,
+            gate_up_proj_weight,
+            down_proj_weight,
+            gate_up_activations,
+            num_received_tokens_E,
+        )
+        ctx.block_size = block_size
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        (
+            hidden_states,
+            gate_up_proj_weight,
+            down_proj_weight,
+            gate_up_activations,
+            num_received_tokens_E,
+        ) = ctx.saved_tensors
+        buffers = _packed_bwd_buffers(
+            hidden_states, gate_up_proj_weight, down_proj_weight
+        )
+        hidden_grad, gate_up_grad, down_grad = buffers
+        _nki_packed_bwd_op(
+            hidden_states,
+            gate_up_proj_weight,
+            down_proj_weight,
+            gate_up_activations,
+            grad_output.contiguous(),
+            num_received_tokens_E,
+            *buffers,
+            ctx.block_size,
+        )
+        # Rows past the received count are left undefined: the dispatch backward
+        # reads only the received rows.
+        return (
+            hidden_grad.to(hidden_states.dtype),
+            gate_up_grad.to(gate_up_proj_weight.dtype),
+            down_grad.to(down_proj_weight.dtype),
+            None,
+            None,
+        )
+
+
+def _packed_block_tables(
+    num_tokens_per_expert_E: torch.Tensor,
+    num_received_tokens_E: torch.Tensor,
+    num_blocks: int,
+    block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Per-block expert, first-row and valid-row tables [N, 1] and the block count [1, 1].
+
+    The received rows are expert-major: expert e's rows follow expert e - 1's.
+    The dispatcher gives the last expert the unused capacity in its count, so
+    its real count is the received total minus the other experts' counts. Each
+    expert runs ceil(count / block_size) blocks, in expert order; a block past
+    the count of blocks has no valid rows. num_blocks must be at least the
+    capacity in blocks plus the number of experts. All tables are int32.
+    """
+    device = num_tokens_per_expert_E.device
+    counts_e = num_tokens_per_expert_E.to(torch.int64).reshape(-1)
+    num_experts = counts_e.numel()
+    received = num_received_tokens_E.to(torch.int64).reshape(())
+    counts_e = torch.cat((counts_e[:-1], (received - counts_e[:-1].sum()).reshape(1)))
+    starts_e = counts_e.cumsum(dim=0) - counts_e
+    blocks_e = (counts_e + block_size - 1) // block_size
+    block_ends_e = blocks_e.cumsum(dim=0)
+    block_starts_e = block_ends_e - blocks_e
+
+    blocks_N = torch.arange(num_blocks, device=device, dtype=torch.int64)
+    expert_N = (blocks_N.unsqueeze(1) >= block_ends_e.unsqueeze(0)).sum(dim=1)
+    active_N = expert_N < num_experts
+    expert_N = expert_N.clamp(max=num_experts - 1)
+    offset_N = (blocks_N - block_starts_e[expert_N]) * block_size
+    row_start_N = torch.where(active_N, starts_e[expert_N] + offset_N, 0)
+    valid_N = torch.where(
+        active_N, (counts_e[expert_N] - offset_N).clamp(min=0, max=block_size), 0
+    )
+    expert_N = torch.where(active_N, expert_N, 0)
+    active_block_count = block_ends_e[-1:].reshape(1, 1)
+    return (
+        expert_N.to(torch.int32).reshape(num_blocks, 1),
+        row_start_N.to(torch.int32).reshape(num_blocks, 1),
+        valid_N.to(torch.int32).reshape(num_blocks, 1),
+        active_block_count.to(torch.int32),
+    )
+
+
+@nki_op(
+    "qwen3_nki_moe::nki_moe_packed_multi_expert_fwd",
+    mutates_args={"output_out", "gate_up_activations_out"},
+)
+def _nki_packed_multi_expert_fwd_op(
+    hidden_states: torch.Tensor,
+    gate_up_proj_weight: torch.Tensor,
+    down_proj_weight: torch.Tensor,
+    num_tokens_per_expert_E: torch.Tensor,
+    num_received_tokens_E: torch.Tensor,
+    output_out: torch.Tensor,
+    gate_up_activations_out: torch.Tensor,
+    block_size: int,
+) -> None:
+    kernels = _packed_kernels()
+    block_expert, block_row_start, valid_token_count, active_block_count = (
+        _packed_block_tables(
+            num_tokens_per_expert_E,
+            num_received_tokens_E,
+            gate_up_activations_out.shape[0],
+            block_size,
+        )
+    )
+    kernels["fwd"][LNC](
+        hidden_states,
+        # The dispatcher combine applies the routing scores, so every row has
+        # affinity one: the kernels skip the affinity.
+        None,
+        gate_up_proj_weight,
+        down_proj_weight,
+        valid_token_count,
+        active_block_count,
+        block_size,
+        activation_function=ActFnType.SiLU,
+        skip_gate_proj=False,
+        compute_dtype=nl.bfloat16,
+        accumulation_dtype=nl.float32,
+        checkpoint_activation=True,
+        output_out=output_out,
+        gate_up_activations_T_out=gate_up_activations_out,
+        packed_block_expert=block_expert,
+        packed_block_row_start=block_row_start,
+    )
+
+
+@nki_op(
+    "qwen3_nki_moe::nki_moe_packed_multi_expert_bwd", mutates_args=_PACKED_BWD_MUTATES
+)
+def _nki_packed_multi_expert_bwd_op(
+    hidden_states: torch.Tensor,
+    gate_up_proj_weight: torch.Tensor,
+    down_proj_weight: torch.Tensor,
+    gate_up_activations: torch.Tensor,
+    grad_output: torch.Tensor,
+    num_tokens_per_expert_E: torch.Tensor,
+    num_received_tokens_E: torch.Tensor,
+    hidden_states_grad_out: torch.Tensor,
+    gate_up_proj_weight_grad_out: torch.Tensor,
+    down_proj_weight_grad_out: torch.Tensor,
+    block_size: int,
+) -> None:
+    """Writes the hidden-state and weight grads into the caller's buffers.
+
+    Unit affinity: there is no affinity gradient.
+    """
+    kernels = _packed_kernels()
+    block_expert, block_row_start, valid_token_count, active_block_count = (
+        _packed_block_tables(
+            num_tokens_per_expert_E,
+            num_received_tokens_E,
+            gate_up_activations.shape[0],
+            block_size,
+        )
+    )
+    kernels["bwd"][LNC](
+        hidden_states,
+        gate_up_proj_weight,
+        down_proj_weight,
+        gate_up_activations,
+        grad_output,
+        valid_token_count,
+        active_block_count,
+        block_size,
+        hidden_states_grad_out,
+        gate_up_proj_weight_grad_out,
+        down_proj_weight_grad_out,
+        packed_block_expert=block_expert,
+        packed_block_row_start=block_row_start,
+    )
+
+
+class _PackedMultiExpertBwmm(torch.autograd.Function):
+    """Packed BWMM of all local experts in one launch, in place on the receive buffer.
+
+    Block g of the kernels reads and writes rows [row_start, row_start + B) of
+    the expert-major receive buffer with expert e's weights. An expert's last
+    block runs into the next expert's first rows, which that expert's blocks
+    then rewrite, and the last expert's last block runs up to B - 1 rows past
+    the received rows: the dispatcher adds that much capacity.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        gate_up_proj_weight: torch.Tensor,
+        down_proj_weight: torch.Tensor,
+        num_tokens_per_expert_E: torch.Tensor,
+        num_received_tokens_E: torch.Tensor,
+        block_size: int,
+    ) -> torch.Tensor:
+        capacity = hidden_states.shape[0]
+        num_experts = gate_up_proj_weight.shape[0]
+        # Each expert can end in a partial block, so the tables have one extra
+        # block per expert.
+        num_blocks = -(-capacity // block_size) + num_experts
+        device = hidden_states.device
+        # As in _PackedBwmm: no zeroing of rows nothing reads.
+        output = torch.empty_like(hidden_states)
+        gate_up_activations = torch.empty(
+            (num_blocks, 2, down_proj_weight.shape[1], block_size),
+            device=device,
+            dtype=gate_up_proj_weight.dtype,
+        )
+        _nki_packed_multi_expert_fwd_op(
+            hidden_states,
+            gate_up_proj_weight,
+            down_proj_weight,
+            num_tokens_per_expert_E,
+            num_received_tokens_E,
+            output,
+            gate_up_activations,
+            block_size,
+        )
+        ctx.save_for_backward(
+            hidden_states,
+            gate_up_proj_weight,
+            down_proj_weight,
+            gate_up_activations,
+            num_tokens_per_expert_E,
+            num_received_tokens_E,
+        )
+        ctx.block_size = block_size
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        (
+            hidden_states,
+            gate_up_proj_weight,
+            down_proj_weight,
+            gate_up_activations,
+            num_tokens_per_expert_E,
+            num_received_tokens_E,
+        ) = ctx.saved_tensors
+        buffers = _packed_bwd_buffers(
+            hidden_states, gate_up_proj_weight, down_proj_weight
+        )
+        hidden_grad, gate_up_grad, down_grad = buffers
+        _nki_packed_multi_expert_bwd_op(
+            hidden_states,
+            gate_up_proj_weight,
+            down_proj_weight,
+            gate_up_activations,
+            grad_output.contiguous(),
+            num_tokens_per_expert_E,
+            num_received_tokens_E,
+            *buffers,
+            ctx.block_size,
+        )
+        # Rows past the received count are left undefined: the dispatch backward
+        # reads only the received rows.
+        return (
+            hidden_grad.to(hidden_states.dtype),
+            gate_up_grad.to(gate_up_proj_weight.dtype),
+            down_grad.to(down_proj_weight.dtype),
+            None,
+            None,
+            None,
+        )
+
+
+def nki_packed_multi_expert_fwd(
+    hidden_states: torch.Tensor,
+    gate_up_proj_weight: torch.Tensor,
+    down_proj_weight: torch.Tensor,
+    num_tokens_per_expert_E: torch.Tensor,
+    num_received_tokens_E: torch.Tensor,
+    block_size: int,
+) -> torch.Tensor:
+    """Shard-on-I BWMM of every local expert over an expert-major receive buffer.
+
+    Only the blocks holding received rows run. The capacity needs block_size - 1
+    rows past the received rows.
+    """
+    return _PackedMultiExpertBwmm.apply(
+        hidden_states,
+        gate_up_proj_weight,
+        down_proj_weight,
+        num_tokens_per_expert_E,
+        num_received_tokens_E,
+        block_size,
+    )
+
+
+def nki_packed_fwd(
+    hidden_states: torch.Tensor,
+    gate_up_proj_weight: torch.Tensor,
+    down_proj_weight: torch.Tensor,
+    num_received_tokens_E: torch.Tensor,
+    block_size: int,
+) -> torch.Tensor:
+    """Shard-on-I BWMM over the received prefix of a one-expert receive buffer.
+
+    Only ceil(received / block_size) blocks run. The kernels write zeros to the
+    unused rows of the last partial block and do not touch the later blocks.
+    The capacity must be a multiple of block_size.
+    """
+    return _PackedBwmm.apply(
+        hidden_states,
+        gate_up_proj_weight,
+        down_proj_weight,
+        num_received_tokens_E,
+        block_size,
+    )
+
+
 def _debug_force_load_balance_masked_scores(
     scores: torch.Tensor,
     top_k: int,
@@ -466,21 +1012,54 @@ class NKIGroupedExperts(Module):
 
 
 class BWMMGroupedExperts(GroupedExperts):
-    """GroupedExperts using BWMM after the neuron_ep dispatch.
+    """GroupedExperts for neuron_ep: the packed shard-on-I BWMM.
 
-    The dispatcher returns expert-major local blocks. A one-hot local affinity
-    matrix routes each block to its corresponding packed expert weights; router
-    affinities remain applied by the dispatcher during combine.
+    The dispatcher packs the received rows expert-major at the front of a
+    [C, D] buffer and reports their count. Forward and backward run only the
+    received blocks of all local experts in one launch, reading and writing the
+    buffer in place. The dispatcher applies the router affinities during
+    combine.
     """
 
     @dataclass(kw_only=True, slots=True)
     class Config(GroupedExperts.Config):
         pass
 
+    def __init__(self, config: Config):
+        super().__init__(config)
+        if isinstance(self.token_dispatcher, NeuronEPTokenDispatcher):
+            # The kernels run whole BLOCK_SIZE row blocks; with several local
+            # experts the last expert's last block runs up to BLOCK_SIZE - 1 rows
+            # past the received rows.
+            self.token_dispatcher.capacity_multiple = BLOCK_SIZE
+            self.token_dispatcher.multi_expert_capacity_slack = BLOCK_SIZE
+            # The kernels read only the received rows.
+            self.token_dispatcher.zero_recv_tail = False
+
+    def _experts_forward_with_metadata(
+        self,
+        x_RD: torch.Tensor,
+        num_tokens_per_expert_E: torch.Tensor,
+        metadata: object,
+    ) -> torch.Tensor:
+        # Packed neuron_ep reports the receive capacity as the expert count. The
+        # live receive count lets BWMM skip the padded tail of the receive buffer.
+        num_received_tokens_E = None
+        if isinstance(metadata, NeuronEPDispatchMetadata):
+            num_received_tokens_E = metadata.recv_counts_1E.sum(
+                dim=1, dtype=torch.int32
+            )
+        elif isinstance(metadata, TokenSwitchDispatchMetadata):
+            num_received_tokens_E = metadata.num_received_tokens_1
+        return self._experts_forward(
+            x_RD, num_tokens_per_expert_E, num_received_tokens_E
+        )
+
     def _experts_forward(
         self,
         x_RD: torch.Tensor,
         num_tokens_per_expert_E: torch.Tensor,
+        num_received_tokens_E: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if isinstance(self.w1_EFD, DTensor):
             w1_EFD = self.w1_EFD.to_local()
@@ -508,23 +1087,47 @@ class BWMMGroupedExperts(GroupedExperts):
         ).bfloat16()
         down_proj_weight = w2_EDF.transpose(-2, -1).bfloat16()
 
-        # TODO: Validate the nle>1 neuron_ep + BWMM path on hardware.
-        expert_ends_E = num_tokens_per_expert_E.cumsum(dim=0)
-        expert_starts_E = expert_ends_E - num_tokens_per_expert_E
-        rows_R1 = torch.arange(x_RD.shape[0], device=x_RD.device).unsqueeze(1)
-        local_affinities = (
-            (rows_R1 >= expert_starts_E.unsqueeze(0))
-            & (rows_R1 < expert_ends_E.unsqueeze(0))
-        ).to(torch.float32)
-        (*_, tokens, _, output) = nki_fwd(
-            x_RD.bfloat16(),
-            local_affinities,
+        if num_received_tokens_E is None:
+            if getattr(self.token_dispatcher, "ep_mesh", None) is not None:
+                raise ValueError(
+                    "neuron_ep BWMM needs the received token count from the packed "
+                    "NeuronEPTokenDispatcher metadata."
+                )
+            # Without an EP mesh the local dispatcher returns exactly the routed
+            # rows, expert-sorted, so every row is received.
+            num_received_tokens_E = torch.full(
+                (1,), x_RD.shape[0], device=x_RD.device, dtype=torch.int32
+            )
+        if local_experts == 1:
+            if x_RD.shape[0] % BLOCK_SIZE != 0:
+                raise ValueError(
+                    f"neuron_ep BWMM needs a receive capacity that is a multiple "
+                    f"of {BLOCK_SIZE}; got {x_RD.shape[0]}."
+                )
+            output = nki_packed_fwd(
+                x_RD.bfloat16(),
+                gate_up_proj_weight,
+                down_proj_weight,
+                num_received_tokens_E,
+                BLOCK_SIZE,
+            )
+            return output.type_as(x_RD)
+        rows = x_RD.shape[0]
+        x_CD = x_RD.bfloat16()
+        if getattr(self.token_dispatcher, "ep_mesh", None) is None:
+            # The local dispatcher returns exactly the routed rows, with no room
+            # for the last block to run past them.
+            capacity = (-(-rows // BLOCK_SIZE) + 1) * BLOCK_SIZE
+            x_CD = F.pad(x_CD, (0, 0, 0, capacity - rows))
+        output_CD = nki_packed_multi_expert_fwd(
+            x_CD,
             gate_up_proj_weight,
             down_proj_weight,
-            1,
-            EP_BLOCK_SIZE,
+            num_tokens_per_expert_E,
+            num_received_tokens_E,
+            BLOCK_SIZE,
         )
-        return output[:tokens].type_as(x_RD)
+        return output_CD[:rows].type_as(x_RD)
 
 
 def _local(t):

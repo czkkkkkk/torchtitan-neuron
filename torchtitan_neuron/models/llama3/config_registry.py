@@ -12,6 +12,8 @@ from torchtitan.models.llama3 import model_registry
 from torchtitan.models.llama3.config_registry import llama3_70b, llama3_8b
 from torchtitan.trainer import Trainer
 
+from torchtitan_neuron.models.common.recipes import MXFP8_LAYER_LINEAR_FQNS, with_mxfp8
+
 
 def _llama3_neuron_dense_config(
     flavor, base_factory, *, full_ac: bool, compile_config: CompileConfig | None = None
@@ -95,3 +97,43 @@ def llama3_70b_16layers_fullac_compile() -> Trainer.Config:
     )
     config.model_spec.model.layers = config.model_spec.model.layers[:16]
     return config
+
+
+# --- MXFP8 siblings of the bf16 recipes above (trn3 only) ---
+# A sibling that sets its own TP or batch uses the trn3 MXFP8 speed settings.
+
+
+def llama3_8b_sac_eager_mxfp8() -> Trainer.Config:
+    """``llama3_8b_sac_eager`` at TP4, MXFP8 linears."""
+    config = llama3_8b_sac_eager()
+    config.parallelism.tensor_parallel_degree = 4
+    return with_mxfp8(config, MXFP8_LAYER_LINEAR_FQNS)
+
+
+def llama3_8b_sac_compile_mxfp8() -> Trainer.Config:
+    """``llama3_8b_sac_compile`` at TP4, MXFP8 linears."""
+    config = llama3_8b_sac_compile()
+    config.parallelism.tensor_parallel_degree = 4
+    return with_mxfp8(config, MXFP8_LAYER_LINEAR_FQNS)
+
+
+def llama3_8b_fullac_eager_mxfp8() -> Trainer.Config:
+    return with_mxfp8(llama3_8b_fullac_eager(), MXFP8_LAYER_LINEAR_FQNS)
+
+
+def llama3_70b_fullac_eager_mxfp8() -> Trainer.Config:
+    """``llama3_70b_fullac_eager`` at TP4, local batch 1 and global batch 128, MXFP8 linears."""
+    config = llama3_70b_fullac_eager()
+    config.parallelism.tensor_parallel_degree = 4
+    config.training.local_batch_size = 1
+    config.training.global_batch_size = 128
+    return with_mxfp8(config, MXFP8_LAYER_LINEAR_FQNS)
+
+
+def llama3_70b_fullac_compile_mxfp8() -> Trainer.Config:
+    """``llama3_70b_fullac_compile`` at TP4, local batch 1 and global batch 128, MXFP8 linears."""
+    config = llama3_70b_fullac_compile()
+    config.parallelism.tensor_parallel_degree = 4
+    config.training.local_batch_size = 1
+    config.training.global_batch_size = 128
+    return with_mxfp8(config, MXFP8_LAYER_LINEAR_FQNS)

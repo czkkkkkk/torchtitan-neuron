@@ -3,6 +3,7 @@
 #
 # Licensed under the BSD-3-Clause license.
 
+import dataclasses
 import inspect
 
 import pytest
@@ -12,17 +13,24 @@ pytest.importorskip("spmd_types")
 pytest.importorskip("torch_neuronx")
 
 from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
-from torchtitan.distributed.activation_checkpoint import FullAC
+from torchtitan.components.quantization.utils import has_quantization
+from torchtitan.distributed.activation_checkpoint import FullAC, SelectiveAC
 from torchtitan.models.common.attention import ScaledDotProductAttention
+from torchtitan.models.common.nn_modules import Linear
 from torchtitan.models.common.rope import CosSinRoPE
 from torchtitan.models.qwen3 import (
     config_registry as core_config_registry,
     model_registry as core_model_registry,
     qwen3_configs,
 )
+from torchtitan.tools.utils import has_neuron_capability
 
 from torchtitan_neuron.components.quantization import torchao_supports_neuron
+from torchtitan_neuron.components.quantization.mx_moe import (
+    NeuronMXFP8GroupedExpertsConverter,
+)
 from torchtitan_neuron.models.qwen3 import config_registry, model_registry, nki_moe
+from torchtitan_neuron.tests.models.common.mxfp8_test_utils import assert_nki_wrapx
 
 
 def _config_factories():
@@ -42,8 +50,8 @@ def _config_factories():
         # unless torchao with Neuron support is installed (public torchao lacks it).
         marks = (
             pytest.mark.skipif(
-                not torchao_supports_neuron(),
-                reason="MXFP8 configs require torchao with Neuron support",
+                not torchao_supports_neuron() or not has_neuron_capability("mxfp8"),
+                reason="MXFP8 configs require torchao with Neuron support and trn3",
             )
             if "mxfp8" in name
             else ()
@@ -118,6 +126,55 @@ def test_eager_and_compile_recipes_select_the_same_nki_model():
     assert compiled.compile.backend == "neuron"
     assert compiled.compile.components == ["model", "loss", "grad_clip"]
     assert compiled.override.imports == []
+
+
+def test_mxfp8_experts_converter_moves_the_routed_experts():
+    mx = pytest.importorskip("torchtitan_neuron.models.qwen3.nki_moe_mxfp8")
+    model = config_registry.qwen3_30b_a3b_nki_fullac_eager().model_spec.model
+    bf16_layers = [(layer.moe.router, layer.moe.experts) for layer in model.layers]
+
+    model = NeuronMXFP8GroupedExpertsConverter.Config().build().convert(model)
+
+    for layer, (router, bf16_experts) in zip(model.layers, bf16_layers, strict=True):
+        experts = layer.moe.experts
+        assert type(experts) is mx.MXFP8NKIGroupedExperts.Config
+        assert (experts.quant_scheme, experts.save_gate_up_proj_act) == ("1x32", True)
+        assert (
+            experts.dim,
+            experts.hidden_dim,
+            experts.num_experts,
+            experts.top_k,
+        ) == (
+            bf16_experts.dim,
+            bf16_experts.hidden_dim,
+            bf16_experts.num_experts,
+            bf16_experts.top_k,
+        )
+        assert layer.moe.router is router  # only the experts change
+
+
+def test_mxfp8_experts_converter_routes_prequantization_to_routed_experts():
+    pytest.importorskip("torchtitan_neuron.models.qwen3.nki_moe_mxfp8")
+    model = config_registry.qwen3_30b_a3b_nki_fullac_eager().model_spec.model
+    converter = NeuronMXFP8GroupedExpertsConverter.Config(prequantize_weights=True)
+
+    converted = converter.build().convert(model)
+
+    # True resolves to before_gather, as in the dense path.
+    for layer in converted.layers:
+        experts = layer.moe.experts
+        assert experts.prequantize_weights is True
+
+
+def test_mxfp8_experts_converter_rejects_prequantized_neuron_ep_experts():
+    """The neuron_ep experts have no pre-quantized path: the ops implement the kernels'
+    routed mode only."""
+    pytest.importorskip("torchtitan_neuron.models.qwen3.nki_moe_mxfp8")
+    model = config_registry.qwen3_235b_a22b_neuron().model_spec.model
+    converter = NeuronMXFP8GroupedExpertsConverter.Config(prequantize_weights=True)
+
+    with pytest.raises(ValueError, match="does not implement the pre-quantized"):
+        converter.build().convert(model)
 
 
 @pytest.mark.parametrize(
@@ -220,6 +277,27 @@ def test_qwen3_32b_dense_compile_contract():
     assert config.override.imports == []
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "qwen3_235b_a22b_neuron",
+        "qwen3_235b_6layers_ep64_nle1_tp4_neuron_ep_compile",
+        "qwen3_235b_6layers_ep128_nle1_tp4_neuron_ep_compile",
+        "qwen3_235b_6layers_ep64_nle2_tp4_neuron_ep_compile",
+        "qwen3_235b_6layers_ep64_nle1_tp4_neuron_ep_pp2_compile",
+    ],
+)
+def test_qwen3_235b_neuron_ep_sac_recomputes_moe_expert_kernels(name):
+    ac = getattr(config_registry, name)().activation_checkpoint
+    assert isinstance(ac, SelectiveAC.Config)
+    assert ac.save_moe_expert_kernels is False
+
+
+def test_selective_ac_saves_moe_expert_kernels_by_default():
+    # Recipes that do not opt out (e.g. the EP1 routed Qwen3-30B SAC entries).
+    assert SelectiveAC.Config().save_moe_expert_kernels is True
+
+
 def test_qwen3_235b_production_recipe():
     config = config_registry.qwen3_235b_a22b_neuron()
 
@@ -235,3 +313,99 @@ def test_qwen3_235b_production_recipe():
     assert config.compile.backend == "neuron"
     for layer in config.model_spec.model.layers:
         assert isinstance(layer.moe.experts, nki_moe.BWMMGroupedExperts.Config)
+
+
+@pytest.mark.skipif(
+    not has_neuron_capability("mxfp8"),
+    reason="requires a real Neuron trn3 device (the linear converter build gates on it)",
+)
+def test_qwen3_8b_mxfp8_runs_the_nki_wrapx_linears():
+    model = config_registry.qwen3_8b_mxfp8().model_spec.model
+    quantized = [
+        linear
+        for _fqn, linear, _parent, _attr in model.traverse(Linear.Config)
+        if has_quantization(linear)
+    ]
+    assert quantized
+    for linear in quantized:
+        assert_nki_wrapx(linear.backend_options)
+
+
+_DENSE_MXFP8_BASES = [
+    "qwen3_0_6b_tp1_fsdp64_sac_eager",
+    "qwen3_0_6b_tp1_fsdp64_fullac_compile",
+    "qwen3_1_7b_tp1_fsdp64_fullac_eager",
+    "qwen3_1_7b_tp1_fsdp64_fullac_compile",
+    "qwen3_4b_tp4_fsdp16_sac_eager",
+    "qwen3_4b_tp4_fsdp16_sac_compile",
+    "qwen3_8b_tp1_fsdp64_fullac_eager",
+    "qwen3_8b_tp1_fsdp64_fullac_compile",
+    "qwen3_14b_tp4_fsdp16_fullac_eager",
+    "qwen3_14b_tp4_fsdp16_fullac_compile",
+    "qwen3_32b_tp4_fsdp16_fullac_eager",
+    "qwen3_32b_tp4_fsdp16_fullac_compile",
+]
+_MOE_MXFP8_BASES = [
+    "qwen3_30b_a3b_nki_fullac_eager",
+    "qwen3_30b_a3b_nki_fullac_compile",
+    "qwen3_235b_6layers_ep64_nle1_tp4_neuron_ep",
+    "qwen3_235b_6layers_ep64_nle1_tp4_neuron_ep_compile",
+    "qwen3_235b_6layers_ep128_nle1_tp4_neuron_ep_compile",
+    "qwen3_235b_6layers_ep64_nle2_tp4_neuron_ep_compile",
+    "qwen3_235b_94layers_ep128_tp4_fsdp64_pp1_4k_neuron_ep_compile",
+]
+# What a sibling sets on top of its bf16 recipe: (parallelism, training) fields.
+_MXFP8_SPEED_SETTINGS = {
+    "qwen3_0_6b_tp1_fsdp64_sac_eager": (
+        {},
+        {"local_batch_size": 4, "global_batch_size": 256},
+    ),
+    "qwen3_0_6b_tp1_fsdp64_fullac_compile": (
+        {},
+        {"local_batch_size": 4, "global_batch_size": 256},
+    ),
+    "qwen3_1_7b_tp1_fsdp64_fullac_eager": (
+        {},
+        {"local_batch_size": 4, "global_batch_size": 256},
+    ),
+    "qwen3_1_7b_tp1_fsdp64_fullac_compile": (
+        {},
+        {"local_batch_size": 4, "global_batch_size": 256},
+    ),
+    "qwen3_4b_tp4_fsdp16_sac_eager": (
+        {},
+        {"local_batch_size": 2, "global_batch_size": 32},
+    ),
+    "qwen3_4b_tp4_fsdp16_sac_compile": (
+        {},
+        {"local_batch_size": 2, "global_batch_size": 32},
+    ),
+}
+
+
+@pytest.mark.skipif(
+    not has_neuron_capability("mxfp8"),
+    reason="requires a real Neuron trn3 device (the linear converter build gates on it)",
+)
+@pytest.mark.parametrize("base", _DENSE_MXFP8_BASES + _MOE_MXFP8_BASES)
+def test_mxfp8_siblings_quantize_only_their_fqns(base):
+    moe = base in _MOE_MXFP8_BASES
+    fqns = ["attention"] if moe else ["layers"]
+    config = getattr(config_registry, f"{base}_mxfp8")()
+    bf16 = getattr(config_registry, base)()
+    model = config.model_spec.model
+
+    for fqn, linear, _parent, _attr in model.traverse(Linear.Config):
+        assert has_quantization(linear) == any(t in fqn for t in fqns), fqn
+        if has_quantization(linear):
+            assert_nki_wrapx(linear.backend_options)
+    experts = [layer.moe.experts for layer in model.layers if layer.moe is not None]
+    assert bool(experts) is moe
+    for expert in experts:
+        assert expert.quant_scheme == "1x32"
+        assert getattr(expert, "prequantize_weights", False) is False
+    assert config.compile == bf16.compile
+    parallelism, training = _MXFP8_SPEED_SETTINGS.get(base, ({}, {}))
+    assert config.parallelism == dataclasses.replace(bf16.parallelism, **parallelism)
+    assert config.training == dataclasses.replace(bf16.training, **training)
+    assert type(config.activation_checkpoint) is type(bf16.activation_checkpoint)

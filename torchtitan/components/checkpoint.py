@@ -719,8 +719,11 @@ class CheckpointManager(Configurable):
                 f"Unknown checkpoint async_mode {config.async_mode}"
             ) from e
 
+        # DCP's object collectives run on gloo: over the Neuron device group the pickled metadata
+        # broadcast came back corrupted. Skipped in dry-run mode (fake backend), which has no peer
+        # processes for a gloo group to rendezvous with.
         self.pg: dist.ProcessGroup | None = None
-        if self.async_mode in (AsyncMode.ASYNC, AsyncMode.ASYNC_WITH_PINNED_MEM):
+        if dist.is_initialized() and dist.get_backend() != "fake":
             self.pg = cast(dist.ProcessGroup, dist.new_group(backend="gloo"))
 
         self.stager: DefaultStager | None = None
@@ -845,6 +848,7 @@ class CheckpointManager(Configurable):
                 state_dict,
                 storage_writer=storage_writer,
                 checkpoint_id=checkpoint_save_id,
+                process_group=self.pg,
             )
 
         # Post-Processing
@@ -854,6 +858,7 @@ class CheckpointManager(Configurable):
                 output_dir=checkpoint_id,
                 fqn_to_index_mapping=fqn_to_index_mapping,
                 num_threads=5,
+                process_group=self.pg,
             )
 
         if enable_garbage_collection:
@@ -898,12 +903,16 @@ class CheckpointManager(Configurable):
                 checkpoint_id, from_quantized
             )
 
-            dcp.load(hf_state_dict, storage_reader=hf_storage_reader)
+            dcp.load(
+                hf_state_dict,
+                storage_reader=hf_storage_reader,
+                process_group=self.pg,
+            )
 
             state_dict = self.sd_adapter.from_hf(hf_state_dict)
             self.states[MODEL].load_state_dict(state_dict)
         else:
-            dcp.load(state_dict, checkpoint_id=checkpoint_id)
+            dcp.load(state_dict, checkpoint_id=checkpoint_id, process_group=self.pg)
 
             # TODO: Since we flatten the model states in state_dict, we need to
             # manually call load_state_dict() for the model. Need to fix this.
@@ -936,6 +945,7 @@ class CheckpointManager(Configurable):
             state_dict,
             checkpoint_id=checkpoint_id,
             planner=FusedQKVLoadPlanner(),
+            process_group=self.pg,
         )
 
         # Ordinary entries either alias live parameters or need their normal module
