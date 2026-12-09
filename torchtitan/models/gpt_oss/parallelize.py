@@ -82,6 +82,7 @@ def parallelize_gptoss(
                 # pyrefly: ignore [missing-attribute]
                 [block.attention.inner_attention for block in model.layers.values()],
                 parallel_dims.get_mesh("cp"),
+                rotate_method=parallelism.context_parallel_rotate_method,
             )
         if parallel_dims.tp_enabled or parallel_dims.ep_enabled:
             model.parallelize(parallel_dims)

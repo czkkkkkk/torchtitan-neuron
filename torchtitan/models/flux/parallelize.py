@@ -57,7 +57,11 @@ def parallelize_flux(
         model.parallelize(parallel_dims)
         annotate_dp_cp_params_as_r(model, parallel_dims)
     elif parallel_dims.cp_enabled:
-        apply_cp(model, parallel_dims.get_mesh("cp"))
+        apply_cp(
+            model,
+            parallel_dims.get_mesh("cp"),
+            rotate_method=parallelism.context_parallel_rotate_method,
+        )
 
     if compile_config.enable and "model" in compile_config.components:
         apply_compile(model, compile_config)
@@ -188,7 +192,9 @@ def apply_ac(model: nn.Module):
     logger.info("Applied full activation checkpointing to the model")
 
 
-def apply_cp(model: nn.Module, cp_mesh: DeviceMesh) -> None:
+def apply_cp(
+    model: nn.Module, cp_mesh: DeviceMesh, *, rotate_method: str = "allgather"
+) -> None:
     """
     Apply context parallelism to the Flux model.
 
@@ -196,6 +202,8 @@ def apply_cp(model: nn.Module, cp_mesh: DeviceMesh) -> None:
         model: The Flux model with double_blocks and single_blocks containing
             inner attention modules.
         cp_mesh: Device mesh for context parallel dimension
+        rotate_method: How SDPA ring attention moves K/V between ring steps.
+            See `apply_cp_to_forward`.
 
     Note:
         - Uses SDPA attention type
@@ -219,7 +227,7 @@ def apply_cp(model: nn.Module, cp_mesh: DeviceMesh) -> None:
         attention_modules.append(single_block.inner_attention)
 
     # Apply CP using direct forward wrapping (always uses SDPA for Flux)
-    apply_cp_to_forward(attention_modules, cp_mesh)
+    apply_cp_to_forward(attention_modules, cp_mesh, rotate_method=rotate_method)
 
 
 def parallelize_encoders(

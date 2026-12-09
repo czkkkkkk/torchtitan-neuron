@@ -216,6 +216,23 @@ class ParallelismConfig:
     - None: Disable load balancing
     """
 
+    context_parallel_rotate_method: str = "allgather"
+    """
+    How SDPA context parallelism moves K/V between ring steps. Options:
+    - "allgather": one all-gather per layer, so every rank holds K and V at the
+      full sequence length. Fewest collectives, one buffer of
+      `context_parallel_degree x (K + V)` bytes.
+    - "alltoall": a rotating per-shard buffer. One collective per ring step,
+      and the buffer stays the size of a single shard.
+
+    "allgather" is PyTorch's default and is kept here so existing results stay
+    reproducible. At long sequence lengths the all-gathered buffer is a single
+    large contiguous allocation that can exhaust a device while plenty of
+    fragmented memory remains; "alltoall" trades extra collectives for a buffer
+    `context_parallel_degree` times smaller. FlexAttention supports "allgather"
+    only.
+    """
+
     def __post_init__(self):
         if self.spmd_backend not in {"default", "full_dtensor", "spmd_types"}:
             raise ValueError(
@@ -226,6 +243,12 @@ class ParallelismConfig:
             raise ValueError(
                 "context_parallel_load_balancer cannot be an empty string. "
                 "Use None to disable load balancing."
+            )
+        if self.context_parallel_rotate_method not in {"allgather", "alltoall"}:
+            raise ValueError(
+                "parallelism.context_parallel_rotate_method must be "
+                "'allgather' or 'alltoall', not "
+                f"{self.context_parallel_rotate_method!r}."
             )
         if self.enable_fsdp_symm_mem and (
             not torch.cuda.is_available()
