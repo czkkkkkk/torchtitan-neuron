@@ -18,6 +18,7 @@ from torch.distributed.tensor.experimental._attention import (
     _enable_context_parallel_dispatcher,
     _HeadTailLoadBalancer,
     _PTRRLoadBalancer,
+    set_rotate_method,
 )
 from torch.distributed.tensor.experimental._context_parallel._attention import (
     flex_cp_allgather,
@@ -66,6 +67,8 @@ def apply_cp_to_rope(
 def apply_cp_to_forward(
     attention_modules: Sequence[nn.Module],
     cp_mesh: DeviceMesh,
+    *,
+    rotate_method: str = "allgather",
 ) -> None:
     """Wrap inner attention ``forward`` with CP logic.
 
@@ -83,9 +86,20 @@ def apply_cp_to_forward(
     Args:
         attention_modules: Sequence of inner attention modules to apply CP to.
         cp_mesh: Device mesh for context parallel dimension.
+        rotate_method: How SDPA ring attention moves K/V between ring steps,
+            "allgather" (PyTorch's default) or "alltoall". "allgather" holds
+            all CP shards of K and V in one contiguous buffer, so its size
+            grows with the global sequence length; "alltoall" rotates a buffer
+            the size of a single shard. FlexAttention supports "allgather" only.
     """
     first = attention_modules[0]
     if isinstance(first, FlexAttention):
+        if rotate_method != "allgather":
+            raise ValueError(
+                "FlexAttention context parallelism all-gathers K/V directly, so "
+                f"rotate_method={rotate_method!r} would be ignored. Use SDPA "
+                "attention to select a rotation method."
+            )
         for mod in attention_modules:
             original_forward = mod.forward
 
@@ -110,6 +124,10 @@ def apply_cp_to_forward(
 
     elif isinstance(first, ScaledDotProductAttention):
         _enable_context_parallel_dispatcher()
+        # Process-wide: _cp_options is module state inside PyTorch, so this must
+        # be set before the first wrapped forward, not per module.
+        set_rotate_method(rotate_method)
+        logger.info("SDPA context parallel K/V rotation: %s", rotate_method)
 
         for mod in attention_modules:
             original_forward = mod.forward

@@ -387,7 +387,12 @@ def apply_cp_to_attention(
     model: nn.Module,
     parallel_dims: ParallelDims,
 ) -> None:
-    """Wrap each layer's inner attention with CP logic."""
+    """Wrap each layer's inner attention with CP logic.
+
+    TODO: this path does not read `parallelism.context_parallel_rotate_method`,
+    so it always uses the "allgather" rotation. Thread the config through if the
+    graph trainer needs long-context CP.
+    """
     attention_modules = [
         # pyrefly: ignore [missing-attribute]
         block.attention.inner_attention
